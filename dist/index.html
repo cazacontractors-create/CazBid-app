@@ -11309,13 +11309,60 @@ function App() {
       return false;
     }
   };
+  // The CO record lives in the shared store (that's what lets the field contribute), which is
+  // keyed by job + code. Rather than making the user think about crew codes, provision one
+  // silently the first time they open a change order on an unlinked job.
+  const coEnsureLink = async job => {
+    if (job.crewPin) return job.crewPin;
+    const pin = ((String(job.name || "JOB").replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) || "JOB") + Math.floor(10 + Math.random() * 90)).toUpperCase();
+    const rec = job.estimateId ? estimates.find(e => e.id === job.estimateId) : null;
+    const ev = rec ? cjEstVals(rec) : null;
+    const r = await fetch("/.netlify/functions/crew", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        op: "setup",
+        job: {
+          id: job.id,
+          name: job.name,
+          trade: job.trade || "",
+          pin: pin,
+          estCost: ev ? ev.total : (num(job.planned && job.planned.mats) || 0) + (num(job.planned && job.planned.labor) || 0),
+          estHours: ev ? ev.mh : num(job.planned && job.planned.mh) || 0
+        }
+      })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "couldn't set up the shared record");
+    cjUpdate(job.id, j => {
+      j.crewPin = pin;
+    });
+    return pin;
+  };
   const coNewCO = async job => {
     const title = window.prompt("What's the change? (e.g. Replace rotted decking)");
     if (!title || !title.trim()) return;
+    if (!job.crewPin) {
+      setCoBusy("link");
+      try {
+        await coEnsureLink(job);
+        job = Object.assign({}, job, {
+          crewPin: (costJobsRef.current.find(x => x.id === job.id) || {}).crewPin
+        });
+      } catch (e) {
+        setCoBusy("");
+        flash("Couldn't start it — " + errMsg(e));
+        return;
+      }
+      setCoBusy("");
+    }
     const coId = coRid();
     const n = new Set(coEvents.filter(e => e.evt === "open").map(e => e.num)).size + 1;
     const num = "CO-" + String(n).padStart(3, "0");
-    await coAppend(job, [{
+    const jb = costJobsRef.current.find(x => x.id === job.id) || job;
+    await coAppend(jb, [{
       coId: coId,
       evt: "open",
       num: num,
@@ -15304,7 +15351,7 @@ function App() {
       }
     }, "＋ Quick change order ", /*#__PURE__*/React.createElement("span", {
       className: "hint"
-    }, "one line, adjusts contract + figures")), job.crewPin ? /*#__PURE__*/React.createElement("div", {
+    }, "one line, adjusts contract + figures")), /*#__PURE__*/React.createElement("div", {
       style: {
         marginTop: 6
       }
@@ -15349,19 +15396,24 @@ function App() {
         }, c.items.length, " item", c.items.length === 1 ? "" : "s", " · ", t.mh, " MH · ", c.status, c.signatures.length ? " · signed" : "")), /*#__PURE__*/React.createElement("b", null, $0(t.price)));
       }) : null;
     })(), /*#__PURE__*/React.createElement("button", {
-      className: "btn ghost full",
+      className: "btn primary full",
       style: {
         marginTop: 4
       },
+      disabled: coBusy === "link",
       onClick: () => coNewCO(job)
-    }, "🧾 New multi-item change order ", /*#__PURE__*/React.createElement("span", {
-      className: "hint"
-    }, "items · labor · materials · signature"))) : /*#__PURE__*/React.createElement("p", {
+    }, coBusy === "link" ? "Setting it up…" : "🧾 New multi-item change order", " ", /*#__PURE__*/React.createElement("span", {
       className: "hint",
       style: {
-        marginTop: 4
+        color: coBusy === "link" ? undefined : "#fff",
+        opacity: .85
       }
-    }, "Link this job to the crew app (below) to use multi-item change orders the field can add to."), (act.total > 0 || bid) && /*#__PURE__*/React.createElement("div", {
+    }, "items · labor · materials · photos · signature · PDF")), !job.crewPin && /*#__PURE__*/React.createElement("p", {
+      className: "hint",
+      style: {
+        marginTop: 3
+      }
+    }, "Starting one also shares this job with the crew app so the field can add to it.")), (act.total > 0 || bid) && /*#__PURE__*/React.createElement("div", {
       style: {
         marginTop: 10,
         padding: "9px 11px",
