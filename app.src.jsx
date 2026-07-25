@@ -1974,6 +1974,85 @@ function cjVerdict(plan, est, act) {
   else if (act.margin != null) s += " " + coPre + " margin " + act.margin + "%.";
   return s;
 }
+// ===== CHANGE-ORDER MODULE (event-sourced) =====
+// The store has no compare-and-swap, so a mutable CO record edited by office + field at once
+// would lose writes. Instead every contribution is an immutable EVENT appended to the crew log
+// (kind "coev"); CO state is FOLDED from those events in order. Consequences that fall out for
+// free: full audit history, per-entry attribution, revisions, and — because a signature is just
+// an event — a signed revision is permanently the fold up to that event and can never change.
+const CO_STATUSES = ["draft", "in-progress", "internal-review", "customer-review", "sent", "approved", "declined", "work-complete", "ready-to-invoice", "invoiced", "closed"];
+const CO_NEXT = { draft: "Add items, labor and materials", "in-progress": "Send for internal review", "internal-review": "Price it and send to the customer", "customer-review": "Collect a signature or send for approval", sent: "Waiting on the customer", approved: "Do the work, then mark complete", declined: "Revise or close it out", "work-complete": "Mark ready to invoice", "ready-to-invoice": "Convert to an invoice", invoiced: "Close it out", closed: "" };
+const CO_COST_CATS = ["Material", "Subcontractor", "Equipment", "Permit/Fee", "Other"];
+const coRid = () => "co" + Math.random().toString(36).slice(2, 9);
+// Fold an ordered event list into CO state. Pure — every consumer (screen, PDFs, totals, the
+// mirror into job.changeOrders) reads this one function, so they can never disagree.
+function foldCO(events, coId) {
+  const evs = (events || []).filter((e) => e && e.kind === "coev" && e.coId === coId);
+  const co = { id: coId, num: "", title: "", desc: "", createdBy: "", createdAt: "", status: "draft", items: [], labor: [], mats: [], notes: [], signatures: [], revision: 1, lockedThrough: 0, pricing: { mode: "margin", margin: null, markup: null, lump: 0 }, activity: [], voided: {} };
+  evs.forEach((e) => {
+    const who = e.crewName || e.by || "office";
+    const when = e.receivedAt || e.at || "";
+    const act = (what) => co.activity.push({ at: when, who: who, what: what, evt: e.evt });
+    if (e.evt === "void") { co.voided[e.targetId] = { by: who, at: when, why: e.reason || "" }; act("removed an entry" + (e.reason ? " (" + e.reason + ")" : "")); return; }
+    switch (e.evt) {
+      case "open":
+        co.num = e.num || co.num; co.title = e.title || co.title; co.desc = e.desc || co.desc;
+        co.createdBy = co.createdBy || who; co.createdAt = co.createdAt || when;
+        act("opened change order " + (e.num || "")); break;
+      case "edit":
+        if (e.title != null) co.title = e.title; if (e.desc != null) co.desc = e.desc; act("edited the description"); break;
+      case "item":
+        co.items.push({ id: e.itemId, desc: e.desc || "", area: e.area || "", reason: e.reason || "", who: e.assignee || "", by: who, at: when, status: "open", approved: null });
+        act("added item: " + String(e.desc || "").slice(0, 50)); break;
+      case "item-edit": {
+        const it = co.items.find((x) => x.id === e.itemId);
+        if (it) { if (e.desc != null) it.desc = e.desc; if (e.area != null) it.area = e.area; if (e.reason != null) it.reason = e.reason; if (e.assignee != null) it.who = e.assignee; if (e.status != null) it.status = e.status; if (e.approved != null) it.approved = e.approved; }
+        act("updated an item"); break;
+      }
+      case "labor":
+        co.labor.push({ id: e.id, itemId: e.itemId || "", mh: num(e.mh) || 0, rate: num(e.rate) || 0, rateKind: e.rateKind || "reg", crew: num(e.crew) || 1, note: e.note || "", by: who, at: when, srcId: e.srcId || "" });
+        act("logged " + (num(e.mh) || 0) + " MH" + (e.note ? " — " + String(e.note).slice(0, 40) : "")); break;
+      case "mat":
+        co.mats.push({ id: e.id, itemId: e.itemId || "", name: e.name || "", qty: num(e.qty) || 0, unit: e.unit || "", unitCost: num(e.unitCost) || 0, cat: CO_COST_CATS.indexOf(e.cat) >= 0 ? e.cat : "Material", ret: !!e.ret, supplier: e.supplier || "", stale: !!e.stale, by: who, at: when });
+        act((e.ret ? "logged a return/credit: " : "added material: ") + String(e.name || "").slice(0, 40)); break;
+      case "note": co.notes.push({ id: e.id, itemId: e.itemId || "", text: e.text || "", by: who, at: when }); act("added a note"); break;
+      case "status": co.status = CO_STATUSES.indexOf(e.status) >= 0 ? e.status : co.status; act("set status → " + e.status); break;
+      case "price": co.pricing = { mode: e.mode || "margin", margin: e.margin != null ? num(e.margin) : co.pricing.margin, markup: e.markup != null ? num(e.markup) : co.pricing.markup, lump: e.lump != null ? num(e.lump) : co.pricing.lump }; act("set pricing (" + (e.mode || "margin") + ")"); break;
+      case "sign":
+        co.signatures.push({ id: e.id, signer: e.signer || "", revision: co.revision, sigId: e.sigId || "", note: e.note || "", by: who, at: when, device: e.device || "" });
+        co.lockedThrough = co.revision; co.revision += 1; // everything after starts a NEW revision; the signed one is frozen by construction
+        act("signed by " + (e.signer || "customer") + " — revision " + co.lockedThrough + " locked"); break;
+      default: break;
+    }
+  });
+  co.items = co.items.filter((x) => !co.voided[x.id]);
+  co.labor = co.labor.filter((x) => !co.voided[x.id]);
+  co.mats = co.mats.filter((x) => !co.voided[x.id]);
+  co.activity.reverse();
+  return co;
+}
+// Money. Materials net out returns/credits; labor is MH x rate. Price follows the chosen mode —
+// margin uses sellOf (the app's ONE cost->price function: divisor + $25 rounding), never markup math.
+function coTotals(co, sellFn) {
+  const labor = (co.labor || []).reduce((a, l) => a + (num(l.mh) || 0) * (num(l.rate) || 0), 0);
+  const mh = (co.labor || []).reduce((a, l) => a + (num(l.mh) || 0), 0);
+  const byCat = {};
+  (co.mats || []).forEach((m) => { const v = (m.ret ? -1 : 1) * (num(m.qty) || 0) * (num(m.unitCost) || 0); byCat[m.cat] = (byCat[m.cat] || 0) + v; });
+  const mats = byCat["Material"] || 0, subs = byCat["Subcontractor"] || 0, equip = byCat["Equipment"] || 0, permits = byCat["Permit/Fee"] || 0, other = byCat["Other"] || 0;
+  const cost = labor + mats + subs + equip + permits + other;
+  const p = co.pricing || {};
+  let price = 0;
+  if (p.mode === "lump") price = num(p.lump) || 0;
+  else if (p.mode === "markup") price = Math.round((cost * (1 + (num(p.markup) || 0) / 100)) / 25) * 25;
+  else price = (typeof sellFn === "function" && p.margin != null) ? sellFn(cost, num(p.margin)) : Math.round(cost / 25) * 25;
+  const profit = price - cost;
+  return { labor: Math.round(labor), mh: Math.round(mh * 10) / 10, mats: Math.round(mats), subs: Math.round(subs), equip: Math.round(equip), permits: Math.round(permits), other: Math.round(other), cost: Math.round(cost), price: Math.round(price), profit: Math.round(profit), marginPct: price > 0 ? Math.round(((price - cost) / price) * 100) : null, hasStale: (co.mats || []).some((m) => m.stale && !m.ret) };
+}
+// Mirror an APPROVED server CO into the legacy job.changeOrders shape so cjTotals/cjPlanVals —
+// and therefore every margin number in job costing — keep working untouched.
+function coToLegacy(co, t) {
+  return { id: "srv-" + co.id, date: String(co.createdAt || "").slice(0, 10) || new Date().toISOString().slice(0, 10), title: co.num ? (co.num + " · " + co.title) : co.title, description: co.desc || "", price: t.price, expMaterials: t.mats + t.subs + t.equip + t.permits + t.other, expLabor: t.labor, expManHours: t.mh, status: co.status === "approved" || co.status === "work-complete" || co.status === "ready-to-invoice" || co.status === "invoiced" || co.status === "closed" ? "approved" : "draft", approvedDate: (co.signatures[0] && String(co.signatures[0].at || "").slice(0, 10)) || null, approvedNote: co.signatures.length ? ("signed by " + co.signatures[co.signatures.length - 1].signer) : "", photo: null };
+}
 // ===== JOB AUTOPSY — when a job closes, compile its whole story into one dossier and have the
 // AI grade it: where it went right/wrong, root causes, and forward actions. Recommendations wire
 // into EXISTING levers (standing rules save via one tap; rate-book findings point at the blend
@@ -4971,6 +5050,149 @@ function App() {
   };
   // CLOSE + CALIBRATE: actual MH per primary unit vs the rate book, and one tap feeds the EXISTING
   // logActuals loop (dampened blending) — this is how non-roofing rates finally get validated.
+  // ===== CHANGE-ORDER MODULE — state + sync (events ride the crew log; images their own op) =====
+  const [coOpen, setCoOpen] = useState(null);        // {jobId, coId}
+  const [coEvents, setCoEvents] = useState([]);      // raw coev events for the open job
+  const [coImgs, setCoImgs] = useState([]);
+  const [coBusy, setCoBusy] = useState("");
+  const [coSheet, setCoSheet] = useState("");        // "" | "customer" | "internal"
+  const [coItemDraft, setCoItemDraft] = useState(null);
+  const [coLaborDraft, setCoLaborDraft] = useState(null);
+  const [coMatDraft, setCoMatDraft] = useState(null);
+  const [coMatPick, setCoMatPick] = useState(null);  // price-book picker {q} | {q,item,qty,price}
+  const [coSigOpen, setCoSigOpen] = useState(false);
+  const coSigRef = useRef(null);
+  const coPhotoRef = useRef(null);
+  const coDrawing = useRef(false);
+  const coJobOf = () => costJobs.find((j) => j.id === (coOpen && coOpen.jobId)) || null;
+  const coState = () => foldCO(coEvents, coOpen && coOpen.coId);
+  const coRate = (job) => cazaCrewRate((job && (job.trade || job.name)) || "", "", profC.cazaManual) || burdenedRateFloor((job && job.trade) || "", "") || 50;
+  const coLoad = async (job) => {
+    if (!job || !job.crewPin) return;
+    setCoBusy("load");
+    try {
+      const [r1, r2] = await Promise.all([
+        fetch("/.netlify/functions/crew?op=log&job=" + encodeURIComponent(job.id) + "&pin=" + encodeURIComponent(job.crewPin)),
+        fetch("/.netlify/functions/crew?op=co-img&job=" + encodeURIComponent(job.id) + "&pin=" + encodeURIComponent(job.crewPin)),
+      ]);
+      const d1 = await r1.json(); const d2 = await r2.json();
+      if (r1.ok && Array.isArray(d1.entries)) setCoEvents(d1.entries.filter((e) => e && e.kind === "coev"));
+      if (r2.ok && Array.isArray(d2.images)) setCoImgs(d2.images);
+    } catch (e) { flash("Couldn't load change orders — " + errMsg(e)); }
+    setCoBusy("");
+  };
+  // Append events. Optimistic locally, then POSTed; a failure keeps the local copy and says so
+  // (the crew app's offline queue covers the field side; office retries by re-tapping).
+  const coAppend = async (job, evs) => {
+    const stamped = evs.map((e) => Object.assign({ kind: "coev", id: "ce" + rid(), crewName: (profC.name || "office"), at: new Date().toISOString() }, e));
+    setCoEvents((cur) => cur.concat(stamped));
+    try {
+      const r = await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "log", jobId: job.id, pin: job.crewPin, entries: stamped }) });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || "sync failed");
+      return true;
+    } catch (e) { flash("Saved here, not synced yet — " + errMsg(e)); return false; }
+  };
+  const coNewCO = async (job) => {
+    const title = window.prompt("What's the change? (e.g. Replace rotted decking)");
+    if (!title || !title.trim()) return;
+    const coId = coRid();
+    const n = new Set(coEvents.filter((e) => e.evt === "open").map((e) => e.num)).size + 1;
+    const num = "CO-" + String(n).padStart(3, "0");
+    await coAppend(job, [{ coId: coId, evt: "open", num: num, title: title.trim(), desc: "" }]);
+    setCoOpen({ jobId: job.id, coId: coId });
+  };
+  const coEv = async (e) => { const job = coJobOf(); if (job) await coAppend(job, [Object.assign({ coId: coOpen.coId }, e)]); };
+  const coSaveItem = async () => {
+    const d = coItemDraft; if (!d || !String(d.desc || "").trim()) { flash("Describe the work."); return; }
+    await coEv(d.itemId ? { evt: "item-edit", itemId: d.itemId, desc: d.desc.trim(), area: d.area || "", reason: d.reason || "", assignee: d.who || "" }
+                        : { evt: "item", itemId: coRid(), desc: d.desc.trim(), area: d.area || "", reason: d.reason || "", assignee: d.who || "" });
+    setCoItemDraft(null);
+  };
+  const coSaveLabor = async () => {
+    const d = coLaborDraft; if (!d || !(num(d.mh) > 0)) { flash("Enter man-hours."); return; }
+    await coEv({ evt: "labor", id: coRid(), itemId: d.itemId || "", mh: num(d.mh), rate: num(d.rate) || 0, rateKind: d.rateKind || "reg", crew: num(d.crew) || 1, note: d.note || "" });
+    setCoLaborDraft(null);
+  };
+  const coSaveMat = async () => {
+    const d = coMatDraft; if (!d || !String(d.name || "").trim() || !(num(d.qty) > 0)) { flash("Material and quantity, please."); return; }
+    await coEv({ evt: "mat", id: coRid(), itemId: d.itemId || "", name: d.name.trim(), qty: num(d.qty), unit: d.unit || "", unitCost: num(d.unitCost) || 0, cat: d.cat || "Material", ret: !!d.ret, supplier: d.supplier || "", stale: !!d.stale });
+    setCoMatDraft(null); setCoMatPick(null);
+  };
+  // Receipt OCR -> a prefilled material line, with the purchase/return toggle the spec requires.
+  const coScanReceipt = async (file) => {
+    if (!file) return;
+    setCoBusy("ocr");
+    try {
+      const dataUrl = await imageToJpeg(file, 1200, 0.7);
+      const text = await callClaude([{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data: dataUrl.split(",")[1] } }, { type: "text", text: CJ_RECEIPT_PROMPT }] }], { maxTokens: 400, trade: "" });
+      const d = parseJSON(text) || {};
+      const thumb = await dataUrlResize(dataUrl, 480, 0.5).catch(() => dataUrl);
+      const imgId = coRid();
+      const job = coJobOf();
+      if (job) { try { await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: imgId, coId: coOpen.coId, kind: "receipt", caption: String(d.vendor || "receipt"), visible: false, by: profC.name || "office", data: thumb } }) }); setCoImgs((c) => c.concat([{ id: imgId, coId: coOpen.coId, kind: "receipt", caption: String(d.vendor || "receipt"), visible: false, data: thumb }])); } catch (e) {} }
+      setCoMatDraft({ name: String(d.note || d.vendor || "Receipt"), qty: 1, unit: "lot", unitCost: num(d.total) || 0, cat: "Material", ret: false, supplier: String(d.vendor || ""), stale: false, itemId: "", fromReceipt: true, confidence: d.confidence === "low" ? "low" : "high" });
+    } catch (e) { flash("Couldn't read that receipt — enter it by hand."); setCoMatDraft({ name: "", qty: 1, unit: "", unitCost: 0, cat: "Material", ret: false, supplier: "", stale: false, itemId: "" }); }
+    setCoBusy("");
+  };
+  const coAddPhoto = async (file) => {
+    if (!file) return;
+    const job = coJobOf(); if (!job) return;
+    setCoBusy("photo");
+    try {
+      const thumb = await imageToJpeg(file, 900, 0.6);
+      const imgId = coRid();
+      await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: imgId, coId: coOpen.coId, kind: "photo", caption: "", phase: "during", visible: true, by: profC.name || "office", data: thumb } }) });
+      setCoImgs((c) => c.concat([{ id: imgId, coId: coOpen.coId, kind: "photo", caption: "", phase: "during", visible: true, data: thumb }]));
+    } catch (e) { flash("Photo didn't upload — " + errMsg(e)); }
+    setCoBusy("");
+  };
+  const coImgVisible = async (img) => { setCoImgs((c) => c.map((x) => (x.id === img.id ? { ...x, visible: !x.visible } : x))); await coEv({ evt: "note", id: coRid(), text: "photo " + (img.visible ? "hidden from" : "shown to") + " the customer" }); };
+  // SIGNATURE — canvas capture; the image goes to the image store, the event locks the revision.
+  const coSigStart = (e) => { const c = coSigRef.current; if (!c) return; coDrawing.current = true; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.strokeStyle = "#111"; ctx.beginPath(); ctx.moveTo(x, y); };
+  const coSigMove = (e) => { if (!coDrawing.current) return; e.preventDefault(); const c = coSigRef.current; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineTo(x, y); ctx.stroke(); };
+  const coSigEnd = () => { coDrawing.current = false; };
+  const coSigClear = () => { const c = coSigRef.current; if (c) c.getContext("2d").clearRect(0, 0, c.width, c.height); };
+  const coSaveSig = async (signer) => {
+    const job = coJobOf(); const c = coSigRef.current;
+    if (!job || !c) return;
+    if (!signer || !signer.trim()) { flash("Customer name, please."); return; }
+    setCoBusy("sign");
+    try {
+      const data = c.toDataURL("image/jpeg", 0.6);
+      const sigId = coRid();
+      await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: sigId, coId: coOpen.coId, kind: "signature", caption: signer.trim(), visible: true, by: profC.name || "office", data: data } }) });
+      setCoImgs((cur) => cur.concat([{ id: sigId, coId: coOpen.coId, kind: "signature", caption: signer.trim(), visible: true, data: data }]));
+      await coEv({ evt: "sign", id: coRid(), signer: signer.trim(), sigId: sigId, device: "in-person" });
+      await coEv({ evt: "status", status: "approved" });
+      setCoSigOpen(false); coSigClear();
+      flash("Signed by " + signer.trim() + " — that revision is locked.");
+    } catch (e) { flash("Signature didn't save — " + errMsg(e)); }
+    setCoBusy("");
+  };
+  // Mirror APPROVED COs into job.changeOrders so cjTotals/cjPlanVals (and every margin number
+  // in job costing) keep working with zero changes to their code.
+  const coMirror = (job, co, t) => {
+    const leg = coToLegacy(co, t);
+    cjUpdate(job.id, (j) => {
+      const cur = (j.changeOrders || []).slice();
+      const i = cur.findIndex((c) => c.id === leg.id);
+      if (i >= 0) cur[i] = Object.assign({}, cur[i], leg); else cur.unshift(leg);
+      j.changeOrders = cur;
+    });
+  };
+  const coPrintSheet = (which) => {
+    setCoSheet(which);
+    setTimeout(() => {
+      const prev = document.title;
+      const co = coState(); const job = coJobOf();
+      document.title = (co.num || "change-order") + "-" + (which === "customer" ? "customer" : "internal") + "-" + String((job && job.name) || "job").replace(/[^a-zA-Z0-9]+/g, "-").slice(0, 24);
+      let done = false; const restore = () => { if (done) return; done = true; document.title = prev; };
+      window.addEventListener("afterprint", restore, { once: true });
+      setTimeout(restore, 3000);
+      try { setTimeout(() => window.print(), 60); } catch (e) { flash("Use Share → Print to save the PDF."); }
+    }, 120);
+  };
   // JOB AUTOPSY — one Opus pass over the compiled dossier; result persists on the job.
   const [cjAutopsyBusy, setCjAutopsyBusy] = useState(null); // job id running
   const [cjCostsOpen, setCjCostsOpen] = useState(true);      // entries list collapse (auto-collapses on receipt-heavy jobs)
@@ -6774,7 +6996,7 @@ function App() {
               <p className="hint" style={{ marginTop: -2 }}>Receipts, labor, man-hours — compared against what you figured and what CazBid estimated.</p>
               {costJobs.length === 0 && <p className="hint">No jobs yet. Tap ＋ New Job — or build an estimate; every saved estimate creates its job here automatically.</p>}
               {costJobs.map((j) => { const a = cjTotals(j); return (
-                <button type="button" key={j.id} style={{ display: "flex", width: "100%", textAlign: "left", alignItems: "center", gap: 8, background: "transparent", border: "none", borderBottom: "1px solid #f0f0f0", padding: "8px 2px", cursor: "pointer" }} onClick={() => { setCjDraft(null); setCjHoursDraft(null); setCjPbPick(null); setCjEstPick(null); setCjCoDraft(null); setCjCostsOpen((j.costs || []).length <= 6); setCjOpen(j.id); }}>
+                <button type="button" key={j.id} style={{ display: "flex", width: "100%", textAlign: "left", alignItems: "center", gap: 8, background: "transparent", border: "none", borderBottom: "1px solid #f0f0f0", padding: "8px 2px", cursor: "pointer" }} onClick={() => { setCjDraft(null); setCjHoursDraft(null); setCjPbPick(null); setCjEstPick(null); setCjCoDraft(null); setCjCostsOpen((j.costs || []).length <= 6); setCjOpen(j.id); setCoEvents([]); setCoImgs([]); coLoad(j); }}>
                   <span style={{ flex: 1, minWidth: 0 }}>
                     <b style={{ display: "block", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", fontSize: 13.5 }}>{j.name}{j.status === "closed" ? " · ✓ closed" : ""}</b>
                     <span className="hint" style={{ display: "block", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{[j.customerName, j.address, j.estimateId ? (j.afterTheFact ? "estimate (after the fact)" : "estimate ✓") : "no estimate"].filter(Boolean).join(" · ")}</span>
@@ -6924,7 +7146,27 @@ function App() {
                     </div>
                   </div>
                 ) : (
-                  <button className="btn ghost full" style={{ marginTop: 4 }} onClick={() => { setCjDraft(null); setCjPbPick(null); setCjEstPick(null); setCjCoDraft({ jobId: job.id, title: "", description: "", price: "", expMaterials: "", expLabor: "", expManHours: "", photo: null, status: "draft" }); }}>＋ Change order <span className="hint">approved COs adjust contract + figures</span></button>
+                  <button className="btn ghost full" style={{ marginTop: 4 }} onClick={() => { setCjDraft(null); setCjPbPick(null); setCjEstPick(null); setCjCoDraft({ jobId: job.id, title: "", description: "", price: "", expMaterials: "", expLabor: "", expManHours: "", photo: null, status: "draft" }); }}>＋ Quick change order <span className="hint">one line, adjusts contract + figures</span></button>
+                )}
+                {/* CHANGE-ORDER MODULE — multi-item, shared with the field, signed + printable */}
+                {job.crewPin ? (
+                  <div style={{ marginTop: 6 }}>
+                    {(() => {
+                      const cos = [...new Set(coEvents.filter((e) => e.evt === "open").map((e) => e.coId))].map((id) => foldCO(coEvents, id));
+                      return cos.length ? cos.map((c) => { const t = coTotals(c, sellOf); return (
+                        <button key={c.id} type="button" style={{ display: "flex", width: "100%", alignItems: "center", gap: 8, textAlign: "left", background: "#fff", border: "1px solid #DCE8DF", borderRadius: 10, padding: "8px 10px", marginBottom: 4, cursor: "pointer" }} onClick={() => { setCoOpen({ jobId: job.id, coId: c.id }); }}>
+                          <span style={{ flex: 1, minWidth: 0 }}>
+                            <b style={{ display: "block", fontSize: 13 }}>{c.num} · {c.title}</b>
+                            <span className="hint">{c.items.length} item{c.items.length === 1 ? "" : "s"} · {t.mh} MH · {c.status}{c.signatures.length ? " · signed" : ""}</span>
+                          </span>
+                          <b>{$0(t.price)}</b>
+                        </button>
+                      ); }) : null;
+                    })()}
+                    <button className="btn ghost full" style={{ marginTop: 4 }} onClick={() => coNewCO(job)}>🧾 New multi-item change order <span className="hint">items · labor · materials · signature</span></button>
+                  </div>
+                ) : (
+                  <p className="hint" style={{ marginTop: 4 }}>Link this job to the crew app (below) to use multi-item change orders the field can add to.</p>
                 )}
                 {/* ESTIMATE VS ACTUAL — the payoff: up to three columns, variance colored, verdict on top */}
                 {(act.total > 0 || bid) && (
@@ -8510,6 +8752,293 @@ function App() {
       )}
 
       {/* STALE PRICES "reprice run" print view — grouped supplier → trade; @media print isolates .stalesheet. */}
+      {/* ===== CHANGE-ORDER MODULE — primary screen (spec 18). Direct child of .app so the
+           print sheets below can isolate; every control is .no-print. ===== */}
+      {coOpen && (() => {
+        const job = coJobOf(); if (!job) return null;
+        const co = coState(); const t = coTotals(co, sellOf);
+        const imgs = coImgs.filter((x) => x.coId === co.id);
+        const sigs = imgs.filter((x) => x.kind === "signature");
+        const locked = co.lockedThrough > 0;
+        const rate = coRate(job);
+        const itemsOf = (id) => ({ labor: co.labor.filter((l) => l.itemId === id), mats: co.mats.filter((m) => m.itemId === id), photos: imgs.filter((p) => p.itemId === id && p.kind === "photo") });
+        const act = cjTotals(job);
+        return (
+          <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 82, background: "#f4f6f8", overflowY: "auto" }}>
+            <div style={{ maxWidth: 620, margin: "0 auto", padding: 14 }}>
+              {/* HEADER */}
+              <div className="no-print" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button className="btn ghost" style={{ padding: "4px 10px" }} onClick={() => { setCoOpen(null); setCoSheet(""); }}>← Job</button>
+                <b style={{ flex: 1, minWidth: 0, fontSize: 15 }}>{job.name}</b>
+                <button className="btn ghost" style={{ padding: "4px 10px" }} disabled={coBusy === "load"} onClick={() => coLoad(job)}>{coBusy === "load" ? "…" : "↻"}</button>
+              </div>
+              <div className="card" style={{ marginTop: 8 }}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 8, flexWrap: "wrap" }}>
+                  <b style={{ fontSize: 19 }}>{co.num}</b>
+                  <span style={{ fontSize: 11, fontWeight: 800, background: "#E4F2E9", color: "#14532d", borderRadius: 8, padding: "2px 9px" }}>rev {co.revision}{locked ? " · rev " + co.lockedThrough + " signed 🔒" : ""}</span>
+                  <span style={{ fontSize: 11, fontWeight: 800, background: "#eef1f4", borderRadius: 8, padding: "2px 9px" }}>{co.status}</span>
+                </div>
+                <div style={{ fontSize: 15, fontWeight: 700, marginTop: 3 }}>{co.title}</div>
+                {co.desc && <div className="hint" style={{ marginTop: 2 }}>{co.desc}</div>}
+                <div className="hint" style={{ marginTop: 3 }}>opened by {co.createdBy || "—"} · {String(co.createdAt).slice(0, 10)}{CO_NEXT[co.status] ? " · next: " + CO_NEXT[co.status] : ""}</div>
+                {/* RUNNING TOTALS */}
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6, marginTop: 8, fontSize: 12.5 }}>
+                  <div><span className="hint">Labor</span><br /><b>{$0(t.labor)}</b> <span className="hint">{t.mh} MH</span></div>
+                  <div><span className="hint">Materials</span><br /><b>{$0(t.mats)}</b></div>
+                  <div><span className="hint">Sub / equip</span><br /><b>{$0(t.subs + t.equip + t.permits + t.other)}</b></div>
+                  <div><span className="hint">Cost</span><br /><b>{$0(t.cost)}</b></div>
+                  <div><span className="hint">Price</span><br /><b style={{ color: "#14532d" }}>{$0(t.price)}</b></div>
+                  <div><span className="hint">Profit</span><br /><b>{$0(t.profit)}</b> <span className="hint">{t.marginPct != null ? t.marginPct + "%" : ""}</span></div>
+                </div>
+                {t.hasStale && <div className="no-print" style={{ marginTop: 6, padding: "6px 9px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 8, fontSize: 12, color: "#8A5A12" }}>⚠️ A material here is priced off a stale book row — verify before sending.</div>}
+                {locked && <div className="no-print" style={{ marginTop: 6, padding: "6px 9px", background: "#F2FBF5", border: "1px solid #BFE6CC", borderRadius: 8, fontSize: 12, color: "#14532d" }}>🔒 Revision {co.lockedThrough} is signed and frozen. Anything added now becomes revision {co.revision}.</div>}
+              </div>
+              {/* QUICK ACTIONS */}
+              <div className="no-print" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
+                <input ref={coPhotoRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ""; if (coBusy === "receipt") coScanReceipt(f); else coAddPhoto(f); }} />
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => setCoItemDraft({ desc: "", area: "", reason: "", who: "" })}>＋ Item</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => setCoLaborDraft({ itemId: "", mh: "", rate: rate, rateKind: "reg", crew: 1, note: "" })}>⏱ Labor</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => { setCoMatDraft(null); setCoMatPick({ q: "" }); }}>📗 Material</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} disabled={coBusy === "ocr"} onClick={() => { setCoBusy("receipt"); setTimeout(() => coPhotoRef.current && coPhotoRef.current.click(), 30); }}>{coBusy === "ocr" ? "Reading…" : "🧾 Receipt"}</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => setCoMatDraft({ name: "", qty: 1, unit: "lot", unitCost: 0, cat: "Subcontractor", ret: false, supplier: "", itemId: "" })}>🔧 Sub</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} disabled={coBusy === "photo"} onClick={() => { setCoBusy(""); setTimeout(() => coPhotoRef.current && coPhotoRef.current.click(), 30); }}>📷 Photo</button>
+              </div>
+              {/* PRICING */}
+              <div className="no-print card" style={{ marginTop: 8 }}>
+                <div className="hint" style={{ fontWeight: 700 }}>Pricing</div>
+                <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                  {[["margin", "Target margin"], ["markup", "Fixed markup"], ["lump", "Lump sum"]].map(([m, lbl]) => (
+                    <button key={m} className="btn ghost" style={{ padding: "4px 10px", fontSize: 12, borderColor: co.pricing.mode === m ? "#14a04a" : undefined, fontWeight: co.pricing.mode === m ? 700 : 400 }} onClick={() => coEv({ evt: "price", mode: m, margin: co.pricing.margin != null ? co.pricing.margin : cazaMarginStd([{ label: job.trade, title: co.title, tradeKey: job.trade }], profC.cazaManual), markup: co.pricing.markup, lump: co.pricing.lump })}>{lbl}</button>
+                  ))}
+                  <input className="in" style={{ width: 110 }} type="number" placeholder={co.pricing.mode === "lump" ? "$ price" : "%"} onBlur={(e) => { const v = num(e.target.value); if (!(v > 0)) return; coEv({ evt: "price", mode: co.pricing.mode, margin: co.pricing.mode === "margin" ? v : co.pricing.margin, markup: co.pricing.mode === "markup" ? v : co.pricing.markup, lump: co.pricing.mode === "lump" ? v : co.pricing.lump }); e.target.value = ""; }} />
+                </div>
+                <div className="hint" style={{ marginTop: 3 }}>{co.pricing.mode === "margin" ? "margin " + (co.pricing.margin != null ? co.pricing.margin + "%" : "not set") : co.pricing.mode === "markup" ? "markup " + (co.pricing.markup || 0) + "%" : "lump " + $0(co.pricing.lump)}</div>
+              </div>
+              {/* ITEM CARDS */}
+              <div className="seclabel" style={{ marginTop: 12 }}>Items <span className="hint">{co.items.length}</span></div>
+              {co.items.map((it) => { const io = itemsOf(it.id); const iLabor = io.labor.reduce((a, l) => a + l.mh * l.rate, 0); const iMh = io.labor.reduce((a, l) => a + l.mh, 0); const iMat = io.mats.reduce((a, m) => a + (m.ret ? -1 : 1) * m.qty * m.unitCost, 0); return (
+                <div key={it.id} className="card" style={{ marginTop: 6 }}>
+                  <div style={{ display: "flex", gap: 8, alignItems: "start" }}>
+                    <span style={{ flex: 1, minWidth: 0 }}>
+                      <b style={{ fontSize: 14 }}>{it.desc}</b>
+                      <span className="hint" style={{ display: "block" }}>{[it.area, it.reason, it.who ? "→ " + it.who : ""].filter(Boolean).join(" · ")}</span>
+                      <span className="hint" style={{ display: "block" }}>added by {it.by}</span>
+                    </span>
+                    <span style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                      <b>{$0(iLabor + iMat)}</b>
+                      <span className="hint" style={{ display: "block" }}>{Math.round(iMh * 10) / 10} MH · {$0(iMat)} mat</span>
+                    </span>
+                  </div>
+                  {io.photos.length > 0 && <div style={{ display: "flex", gap: 4, marginTop: 6, flexWrap: "wrap" }}>{io.photos.map((p) => <img key={p.id} src={p.data} alt="" style={{ width: 54, height: 54, objectFit: "cover", borderRadius: 8 }} />)}</div>}
+                  {(io.labor.length > 0 || io.mats.length > 0) && (
+                    <div style={{ marginTop: 6, fontSize: 12 }}>
+                      {io.labor.map((l) => <div key={l.id} style={{ display: "flex", gap: 6 }}><span style={{ flex: 1 }}>⏱ {l.mh} MH × {$0(l.rate)}{l.rateKind !== "reg" ? " (" + l.rateKind + ")" : ""} <span className="hint">{l.by}{l.note ? " · " + l.note : ""}</span></span><b>{$0(l.mh * l.rate)}</b><button className="btn ghost no-print" style={{ padding: "0 6px" }} onClick={() => { if (window.confirm("Remove this labor entry? (kept in history)")) coEv({ evt: "void", targetId: l.id, reason: "removed by " + (profC.name || "office") }); }}>✕</button></div>)}
+                      {io.mats.map((m) => <div key={m.id} style={{ display: "flex", gap: 6 }}><span style={{ flex: 1 }}>{m.ret ? "↩" : "📦"} {m.name} — {m.qty} {m.unit} × {$0(m.unitCost)} <span className="hint">{m.cat}{m.stale ? " · ⚠️ stale price" : ""}</span></span><b style={{ color: m.ret ? "#b3261e" : undefined }}>{m.ret ? "−" : ""}{$0(m.qty * m.unitCost)}</b><button className="btn ghost no-print" style={{ padding: "0 6px" }} onClick={() => { if (window.confirm("Remove this material line? (kept in history)")) coEv({ evt: "void", targetId: m.id, reason: "removed by " + (profC.name || "office") }); }}>✕</button></div>)}
+                    </div>
+                  )}
+                  <div className="no-print" style={{ display: "flex", gap: 5, marginTop: 6, flexWrap: "wrap" }}>
+                    <button className="btn ghost" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={() => setCoLaborDraft({ itemId: it.id, mh: "", rate: rate, rateKind: "reg", crew: 1, note: "" })}>+ labor</button>
+                    <button className="btn ghost" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={() => { setCoMatDraft(null); setCoMatPick({ q: "", itemId: it.id }); }}>+ material</button>
+                    <button className="btn ghost" style={{ padding: "3px 9px", fontSize: 11.5 }} onClick={() => setCoItemDraft({ itemId: it.id, desc: it.desc, area: it.area, reason: it.reason, who: it.who })}>edit</button>
+                    <button className="btn ghost" style={{ padding: "3px 9px", fontSize: 11.5, borderColor: it.approved ? "#14a04a" : undefined }} onClick={() => coEv({ evt: "item-edit", itemId: it.id, approved: it.approved ? "" : "approved" })}>{it.approved ? "✓ approved" : "approve item"}</button>
+                  </div>
+                </div>
+              ); })}
+              {!co.items.length && <p className="hint">No items yet — tap ＋ Item to add the first discovery.</p>}
+              {/* CO-LEVEL PHOTOS */}
+              {imgs.filter((p) => p.kind !== "signature" && !p.itemId).length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <div className="seclabel">Photos &amp; receipts</div>
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                    {imgs.filter((p) => p.kind !== "signature" && !p.itemId).map((p) => (
+                      <div key={p.id} style={{ position: "relative" }}>
+                        <img src={p.data} alt="" style={{ width: 74, height: 74, objectFit: "cover", borderRadius: 8, opacity: p.visible ? 1 : 0.55 }} />
+                        <button className="btn ghost no-print" style={{ position: "absolute", bottom: 2, right: 2, padding: "0 5px", fontSize: 10 }} title={p.visible ? "customer-visible" : "internal only"} onClick={() => coImgVisible(p)}>{p.visible ? "👁" : "🔒"}</button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {/* SIGNATURE */}
+              <div className="no-print card" style={{ marginTop: 10 }}>
+                <div className="hint" style={{ fontWeight: 700 }}>Customer approval</div>
+                {sigs.map((s) => <div key={s.id} style={{ marginTop: 4 }}><img src={s.data} alt="" style={{ maxWidth: 220, border: "1px solid #eee", borderRadius: 6 }} /><div className="hint">signed by {s.caption} · {String(s.at).slice(0, 10)}</div></div>)}
+                {!coSigOpen ? (
+                  <button className="btn primary full" style={{ marginTop: 6 }} onClick={() => setCoSigOpen(true)}>✍️ Collect in-person signature</button>
+                ) : (
+                  <div style={{ marginTop: 6 }}>
+                    <canvas ref={coSigRef} width={520} height={170} style={{ width: "100%", height: 170, border: "1.5px dashed #bcc7c0", borderRadius: 10, background: "#fff", touchAction: "none" }}
+                      onMouseDown={coSigStart} onMouseMove={coSigMove} onMouseUp={coSigEnd} onMouseLeave={coSigEnd}
+                      onTouchStart={coSigStart} onTouchMove={coSigMove} onTouchEnd={coSigEnd} />
+                    <input className="in" id="coSigner" placeholder="Customer name" style={{ marginTop: 6 }} />
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <button className="btn primary grow1" disabled={coBusy === "sign"} onClick={() => { const el = document.getElementById("coSigner"); coSaveSig(el ? el.value : ""); }}>{coBusy === "sign" ? "Saving…" : "✓ Save signature"}</button>
+                      <button className="btn ghost" onClick={coSigClear}>Clear</button>
+                      <button className="btn ghost" onClick={() => setCoSigOpen(false)}>Cancel</button>
+                    </div>
+                  </div>
+                )}
+              </div>
+              {/* STATUS + OUTPUTS */}
+              <div className="no-print card" style={{ marginTop: 8 }}>
+                <div className="hint" style={{ fontWeight: 700 }}>Status &amp; output</div>
+                <select className="in" style={{ marginTop: 4 }} value={co.status} onChange={(e) => coEv({ evt: "status", status: e.target.value })}>
+                  {CO_STATUSES.map((s) => <option key={s} value={s}>{s}</option>)}
+                </select>
+                <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  <button className="btn ghost grow1" onClick={() => coPrintSheet("customer")}>📄 Customer PDF</button>
+                  <button className="btn ghost grow1" onClick={() => coPrintSheet("internal")}>🔒 Internal PDF</button>
+                </div>
+                <button className="btn primary full" style={{ marginTop: 6 }} onClick={() => { if (!sigs.length && !window.confirm("Nothing is signed yet. Push this to job costing anyway?")) return; coMirror(job, co, t); coEv({ evt: "status", status: co.status === "draft" ? "approved" : co.status }); flash("Pushed to job costing — it now adjusts the contract and margin."); }}>⇩ Push to job costing <span className="hint" style={{ color: "#fff", opacity: .85 }}>adjusts contract + figures</span></button>
+                {act.total > 0 && t.price > 0 && act.total > act.contract && <div style={{ marginTop: 6, padding: "6px 9px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 8, fontSize: 12, color: "#8A5A12" }}>⚠️ Job actuals ({$0(act.total)}) already exceed the contract ({$0(act.contract)}).</div>}
+              </div>
+              {/* ACTIVITY */}
+              <div className="seclabel" style={{ marginTop: 12 }}>Activity <span className="hint">{co.activity.length} entries · nothing is ever overwritten</span></div>
+              <div className="card">
+                {co.activity.slice(0, 40).map((a, i) => (
+                  <div key={i} style={{ display: "flex", gap: 7, fontSize: 12, padding: "3px 0", borderBottom: "1px solid #f2f4f3" }}>
+                    <b style={{ minWidth: 74 }}>{a.who}</b><span style={{ flex: 1 }}>{a.what}</span><span className="hint">{String(a.at).slice(5, 16).replace("T", " ")}</span>
+                  </div>
+                ))}
+              </div>
+              <div style={{ height: 30 }}></div>
+            </div>
+            {/* ---- DRAFT FORMS (overlay) ---- */}
+            {coItemDraft && (
+              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#fff", borderTop: "2px solid #14532d", padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto" }}>
+                <b>{coItemDraft.itemId ? "Edit item" : "New change item"}</b>
+                <label className="estf" style={{ marginTop: 4 }}><span>What's the work?</span><input value={coItemDraft.desc} onChange={(e) => setCoItemDraft({ ...coItemDraft, desc: e.target.value })} placeholder="Replace 12 sheets of rotted CDX" /></label>
+                <div className="estfields">
+                  <label className="estf"><span>Where</span><input value={coItemDraft.area} onChange={(e) => setCoItemDraft({ ...coItemDraft, area: e.target.value })} placeholder="north slope" /></label>
+                  <label className="estf"><span>Why</span><input value={coItemDraft.reason} onChange={(e) => setCoItemDraft({ ...coItemDraft, reason: e.target.value })} placeholder="hidden rot" /></label>
+                  <label className="estf"><span>Who</span><input value={coItemDraft.who} onChange={(e) => setCoItemDraft({ ...coItemDraft, who: e.target.value })} placeholder="crew / sub" /></label>
+                </div>
+                <div style={{ display: "flex", gap: 6, marginTop: 8 }}><button className="btn primary grow1" onClick={coSaveItem}>✓ Save item</button><button className="btn ghost" onClick={() => setCoItemDraft(null)}>Cancel</button></div>
+              </div>
+            )}
+            {coLaborDraft && (
+              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#fff", borderTop: "2px solid #14532d", padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto" }}>
+                <b>Labor</b> <span className="hint">man-hours × rate</span>
+                <div className="estfields" style={{ marginTop: 4 }}>
+                  <label className="estf"><span>Man-hours</span><input type="number" value={coLaborDraft.mh} onChange={(e) => setCoLaborDraft({ ...coLaborDraft, mh: e.target.value })} /></label>
+                  <label className="estf"><span>$/hr</span><input type="number" value={coLaborDraft.rate} onChange={(e) => setCoLaborDraft({ ...coLaborDraft, rate: e.target.value })} /></label>
+                  <label className="estf"><span>Rate type</span><select value={coLaborDraft.rateKind} onChange={(e) => setCoLaborDraft({ ...coLaborDraft, rateKind: e.target.value })}><option value="reg">regular</option><option value="ot">overtime</option><option value="spec">specialty</option><option value="sub">subcontract</option></select></label>
+                  <label className="estf"><span>Item</span><select value={coLaborDraft.itemId} onChange={(e) => setCoLaborDraft({ ...coLaborDraft, itemId: e.target.value })}><option value="">(whole CO)</option>{co.items.map((it) => <option key={it.id} value={it.id}>{it.desc.slice(0, 30)}</option>)}</select></label>
+                </div>
+                <label className="estf"><span>Note <span className="hint">delays, conditions</span></span><input value={coLaborDraft.note} onChange={(e) => setCoLaborDraft({ ...coLaborDraft, note: e.target.value })} /></label>
+                {num(coLaborDraft.mh) > 0 && <div style={{ fontWeight: 800, marginTop: 4 }}>= {$0(num(coLaborDraft.mh) * num(coLaborDraft.rate))}</div>}
+                <div style={{ display: "flex", gap: 6, marginTop: 8 }}><button className="btn primary grow1" onClick={coSaveLabor}>✓ Log labor</button><button className="btn ghost" onClick={() => setCoLaborDraft(null)}>Cancel</button></div>
+              </div>
+            )}
+            {coMatPick && !coMatDraft && (
+              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#fff", borderTop: "2px solid #14532d", padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto", maxHeight: "70vh", overflowY: "auto" }}>
+                <b>Material</b> <span className="hint">from your price book</span>
+                <input className="in" style={{ marginTop: 4 }} value={coMatPick.q} onChange={(e) => setCoMatPick({ ...coMatPick, q: e.target.value })} placeholder="🔍 search…" />
+                {(() => { const q = (coMatPick.q || "").trim().toLowerCase(); const rows = (q ? contractorPriceBook().filter((b) => b.name.toLowerCase().includes(q)) : contractorPriceBook()).slice(0, 20);
+                  return rows.map((b, i) => { const gov = (enginePB || []).find((e) => String(e.material || "").toLowerCase() === b.name.toLowerCase()); const stale = gov ? priceIsStale(gov) : true; return (
+                    <button key={i} type="button" style={{ display: "flex", width: "100%", gap: 8, alignItems: "center", background: "transparent", border: "none", borderBottom: "1px solid #eee", padding: "7px 2px", textAlign: "left", cursor: "pointer", fontSize: 13 }} onClick={() => setCoMatDraft({ name: b.name, qty: 1, unit: b.unit || "", unitCost: b.cost, cat: "Material", ret: false, supplier: gov ? priceSupplier(gov) : "", stale: stale, itemId: coMatPick.itemId || "" })}>
+                      <span style={{ flex: 1, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{b.name}{stale ? <span style={{ color: "#8A5A12", fontWeight: 700 }}> ⚠️</span> : null}<span className="hint" style={{ display: "block" }}>{gov ? priceUpdatedLabel(gov) : "no date on file — treat as stale"}</span></span>
+                      <b>{$0(b.cost)}{b.unit ? <span className="hint">/{b.unit}</span> : null}</b>
+                    </button>
+                  ); }); })()}
+                <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                  <button className="btn ghost grow1" onClick={() => setCoMatDraft({ name: "", qty: 1, unit: "", unitCost: 0, cat: "Material", ret: false, supplier: "", stale: false, itemId: coMatPick.itemId || "" })}>⌨️ Type it in</button>
+                  <button className="btn ghost" onClick={() => setCoMatPick(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+            {coMatDraft && (
+              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: coMatDraft.ret ? "#FFF3F2" : "#fff", borderTop: "2px solid " + (coMatDraft.ret ? "#b3261e" : "#14532d"), padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto" }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <b style={{ flex: 1 }}>{coMatDraft.fromReceipt ? "From the receipt — check it" : "Material / cost"}</b>
+                  <button className="btn ghost" style={{ padding: "3px 10px", fontSize: 12, borderColor: !coMatDraft.ret ? "#14a04a" : undefined, fontWeight: !coMatDraft.ret ? 700 : 400 }} onClick={() => setCoMatDraft({ ...coMatDraft, ret: false })}>Purchase</button>
+                  <button className="btn ghost" style={{ padding: "3px 10px", fontSize: 12, borderColor: coMatDraft.ret ? "#b3261e" : undefined, fontWeight: coMatDraft.ret ? 700 : 400 }} onClick={() => setCoMatDraft({ ...coMatDraft, ret: true })}>Return / credit</button>
+                </div>
+                {coMatDraft.confidence === "low" && <div className="hint" style={{ color: "#8A5A12", fontWeight: 700 }}>⚠️ Hard to read — check every field.</div>}
+                <label className="estf" style={{ marginTop: 4 }}><span>What</span><input value={coMatDraft.name} onChange={(e) => setCoMatDraft({ ...coMatDraft, name: e.target.value })} /></label>
+                <div className="estfields">
+                  <label className="estf"><span>Qty</span><input type="number" value={coMatDraft.qty} onChange={(e) => setCoMatDraft({ ...coMatDraft, qty: e.target.value })} /></label>
+                  <label className="estf"><span>Unit</span><input value={coMatDraft.unit} onChange={(e) => setCoMatDraft({ ...coMatDraft, unit: e.target.value })} /></label>
+                  <label className="estf"><span>$/unit</span><input type="number" step="0.01" value={coMatDraft.unitCost} onChange={(e) => setCoMatDraft({ ...coMatDraft, unitCost: e.target.value })} /></label>
+                  <label className="estf"><span>Type</span><select value={coMatDraft.cat} onChange={(e) => setCoMatDraft({ ...coMatDraft, cat: e.target.value })}>{CO_COST_CATS.map((c) => <option key={c} value={c}>{c}</option>)}</select></label>
+                </div>
+                <label className="estf"><span>Supplier</span><input value={coMatDraft.supplier} onChange={(e) => setCoMatDraft({ ...coMatDraft, supplier: e.target.value })} /></label>
+                {coMatDraft.stale && <div className="hint" style={{ color: "#8A5A12", fontWeight: 700, marginTop: 3 }}>⚠️ That book price is stale — confirm it before it goes on a customer document.</div>}
+                <div style={{ fontWeight: 800, marginTop: 4 }}>{coMatDraft.ret ? "− " : ""}{$0(num(coMatDraft.qty) * num(coMatDraft.unitCost))}</div>
+                <div style={{ display: "flex", gap: 6, marginTop: 8 }}><button className="btn primary grow1" onClick={coSaveMat}>✓ Save</button><button className="btn ghost" onClick={() => { setCoMatDraft(null); setCoMatPick(null); }}>Cancel</button></div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+      {/* ===== CO PRINT SHEETS — same data, two documents (spec 14) ===== */}
+      {coOpen && coSheet && (() => {
+        const job = coJobOf(); if (!job) return null;
+        const co = coState(); const t = coTotals(co, sellOf);
+        const imgs = coImgs.filter((x) => x.coId === co.id);
+        const cust = coSheet === "customer";
+        const shown = imgs.filter((p) => p.kind === "photo" && (cust ? p.visible : true));
+        const sigs = imgs.filter((p) => p.kind === "signature");
+        return (
+          <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 90, background: "#fff", overflowY: "auto" }}>
+            <div style={{ maxWidth: 640, margin: "0 auto", padding: 16 }}>
+              <div className="no-print" style={{ display: "flex", gap: 6, marginBottom: 10 }}>
+                <button className="btn ghost grow1" onClick={() => setCoSheet("")}>✕ Close</button>
+                <button className="btn primary grow1" onClick={() => coPrintSheet(coSheet)}>🖨 Print / Save PDF</button>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", borderBottom: "2px solid #14532d", paddingBottom: 8 }}>
+                <div><div style={{ fontSize: 20, fontWeight: 800 }}>{profC.company || "Caza Contractors"}</div><div className="hint">{[profC.base, profC.town].filter(Boolean).join(" · ")}</div></div>
+                <div style={{ textAlign: "right" }}><div style={{ fontWeight: 800 }}>CHANGE ORDER</div><div>{co.num} · rev {co.lockedThrough || co.revision}</div><div className="hint">{new Date().toISOString().slice(0, 10)}</div></div>
+              </div>
+              {!cust && <div style={{ background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 6, padding: "4px 8px", fontSize: 11, fontWeight: 800, color: "#8A5A12", marginTop: 6 }}>INTERNAL — costs, rates and margin. Not for the customer.</div>}
+              <div style={{ marginTop: 10 }}><b>Job:</b> {job.name}{job.address ? " · " + job.address : ""}<br /><b>Customer:</b> {job.customerName || "—"}</div>
+              <div style={{ marginTop: 8 }}><b>{co.title}</b>{co.desc ? <div>{co.desc}</div> : null}</div>
+              <div className="seclabel" style={{ marginTop: 12 }}>Work covered</div>
+              {co.items.map((it) => { const iL = co.labor.filter((l) => l.itemId === it.id); const iM = co.mats.filter((m) => m.itemId === it.id); const lc = iL.reduce((a, l) => a + l.mh * l.rate, 0); const mc = iM.reduce((a, m) => a + (m.ret ? -1 : 1) * m.qty * m.unitCost, 0); return (
+                <div key={it.id} className="card" style={{ marginTop: 6 }}>
+                  <b>{it.desc}</b>
+                  <div className="hint">{[it.area, it.reason].filter(Boolean).join(" · ")}</div>
+                  {!cust && (
+                    <div style={{ fontSize: 12, marginTop: 4 }}>
+                      {iL.map((l) => <div key={l.id}>⏱ {l.mh} MH × {$0(l.rate)} ({l.rateKind}, crew {l.crew}) — {l.by}{l.note ? " · " + l.note : ""} → <b>{$0(l.mh * l.rate)}</b></div>)}
+                      {iM.map((m) => <div key={m.id}>{m.ret ? "↩ RETURN " : "📦 "}{m.name} {m.qty} {m.unit} × {$0(m.unitCost)}{m.supplier ? " · " + m.supplier : ""} → <b>{m.ret ? "−" : ""}{$0(m.qty * m.unitCost)}</b></div>)}
+                    </div>
+                  )}
+                  {cust && <div style={{ fontSize: 12.5, marginTop: 2 }}>{Math.round(iL.reduce((a, l) => a + l.mh, 0) * 10) / 10} man-hours{mc > 0 ? " + materials" : ""}</div>}
+                  <div style={{ textAlign: "right", fontWeight: 700 }}>{$0(lc + mc)}</div>
+                </div>
+              ); })}
+              {shown.length > 0 && (<><div className="seclabel" style={{ marginTop: 12 }}>Photos</div><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{shown.map((p) => <div key={p.id}><img src={p.data} alt="" style={{ width: 150, borderRadius: 6 }} />{p.caption ? <div className="hint">{p.caption}</div> : null}</div>)}</div></>)}
+              <div className="seclabel" style={{ marginTop: 12 }}>Totals</div>
+              <div className="card">
+                <div className="costrow"><span>Labor{cust ? "" : " (" + t.mh + " MH)"}</span><b>{$0(t.labor)}</b></div>
+                <div className="costrow"><span>Materials{!cust && t.mats < 0 ? " (net of returns)" : ""}</span><b>{$0(t.mats)}</b></div>
+                {(t.subs > 0 || t.equip > 0 || t.permits > 0 || t.other > 0) && <div className="costrow"><span>Subcontractor / equipment / fees</span><b>{$0(t.subs + t.equip + t.permits + t.other)}</b></div>}
+                {!cust && <><div className="costrow"><span>COST</span><b>{$0(t.cost)}</b></div><div className="costrow"><span>Pricing basis</span><b>{co.pricing.mode === "margin" ? "target margin " + (co.pricing.margin || 0) + "%" : co.pricing.mode === "markup" ? "markup " + (co.pricing.markup || 0) + "%" : "lump sum"}</b></div><div className="costrow"><span>Gross profit</span><b>{$0(t.profit)}{t.marginPct != null ? " (" + t.marginPct + "%)" : ""}</b></div></>}
+                <div className="costrow" style={{ fontSize: 16, borderTop: "2px solid #14532d", paddingTop: 6 }}><span><b>TOTAL CHANGE ORDER</b></span><b>{$0(t.price)}</b></div>
+              </div>
+              {cust ? (
+                <div style={{ marginTop: 12, fontSize: 12 }}>
+                  <p>This change order covers work outside the original contract. Approval authorizes the work above and adds the total to the contract amount. Payment terms follow the original agreement.</p>
+                  <div style={{ display: "flex", gap: 20, marginTop: 22 }}>
+                    <div style={{ flex: 1 }}>{sigs.length ? <img src={sigs[sigs.length - 1].data} alt="" style={{ maxWidth: "100%", maxHeight: 70 }} /> : <div style={{ height: 70 }}></div>}<div style={{ borderTop: "1px solid #111" }}>Customer{sigs.length ? " — " + sigs[sigs.length - 1].caption + " · " + String(sigs[sigs.length - 1].at).slice(0, 10) : ""}</div></div>
+                    <div style={{ flex: 1 }}><div style={{ height: 70 }}></div><div style={{ borderTop: "1px solid #111" }}>{profC.company || "Contractor"}</div></div>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="seclabel" style={{ marginTop: 12 }}>Activity &amp; revision history</div>
+                  <div className="card" style={{ fontSize: 11.5 }}>
+                    {co.signatures.map((s) => <div key={s.id}><b>REVISION {s.revision} SIGNED</b> — {s.signer} · {String(s.at).slice(0, 16).replace("T", " ")} · collected by {s.by} ({s.device})</div>)}
+                    {co.activity.map((a, i) => <div key={i}>{String(a.at).slice(0, 16).replace("T", " ")} · <b>{a.who}</b> {a.what}</div>)}
+                  </div>
+                </>
+              )}
+              <div style={{ height: 24 }}></div>
+            </div>
+          </div>
+        );
+      })()}
       {staleSheetOpen && (
         <div className="stalesheet" style={{ position: "fixed", inset: 0, zIndex: 80, background: "#f4f6f8", overflowY: "auto" }}>
           <div style={{ maxWidth: 640, margin: "0 auto", padding: 16 }}>
@@ -9260,11 +9789,11 @@ button{cursor:pointer;font:inherit}
 @media print {
   @page { margin: 12mm; }
   html, body { background:#fff !important; }
-  .app > *:not(.propsheet):not(.stalesheet) { display:none !important; }
-  .propsheet, .stalesheet { position:static !important; inset:auto !important; width:auto !important; background:#fff !important; overflow:visible !important; z-index:auto !important; }
-  .propsheet .no-print, .stalesheet .no-print { display:none !important; }
-  .propsheet .card, .stalesheet .card { box-shadow:none !important; border:1px solid #e0e4e8 !important; break-inside:avoid; }
-  .propsheet img { max-width:100% !important; }
+  .app > *:not(.propsheet):not(.stalesheet):not(.cosheet) { display:none !important; }
+  .propsheet, .stalesheet, .cosheet { position:static !important; inset:auto !important; width:auto !important; background:#fff !important; overflow:visible !important; z-index:auto !important; }
+  .propsheet .no-print, .stalesheet .no-print, .cosheet .no-print { display:none !important; }
+  .propsheet .card, .stalesheet .card, .cosheet .card { box-shadow:none !important; border:1px solid #e0e4e8 !important; break-inside:avoid; }
+  .propsheet img, .cosheet img { max-width:100% !important; }
   * { -webkit-print-color-adjust:exact !important; print-color-adjust:exact !important; }
 }
 `;
