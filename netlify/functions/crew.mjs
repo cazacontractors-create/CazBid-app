@@ -22,6 +22,9 @@
                its current pin. Returns { job }.
      join   { pin, name, phone } -> { crewId, jobs:[{id,name,trade,estCost,estHours}] }
             (active jobs matching the pin; pins never echo back)
+     co-img { jobId, pin, image:{id,coId,itemId,kind,caption,phase,visible,by,data} }
+            -> CO photos/signatures at cophoto:<jobId> (300KB/call — the log's 8KB/entry
+               cap can't hold images). Append-only, dup-safe by image id.
      log    { jobId, pin, entries:[...] } -> { ok, count } — APPEND-ONLY (audit trail:
             crew can add, never edit or delete). Caps: 50 entries/call, 100KB body,
             8KB per entry (receipt/CO photos stay in the crew app device, not here).
@@ -37,7 +40,11 @@ const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, 
 const rid = () => Math.random().toString(36).slice(2, 10);
 const S = (v, n) => String(v == null ? "" : v).slice(0, n || 200);
 const N = (v) => { const x = parseFloat(v); return isNaN(x) ? 0 : x; };
-const KINDS = ["cost", "hours", "timer", "co"];
+// "coev" = CHANGE-ORDER EVENT (event-sourced CO module). Rides op=log so it inherits the
+// crew app's offline queue, id-dedup and append-only audit guarantees. State is FOLDED from
+// these events client-side — the store has no etag/CAS, so a mutable CO record shared by
+// office+field would lose updates; an append-only event log cannot.
+const KINDS = ["cost", "hours", "timer", "co", "coev"];
 
 const pubJob = (j) => ({ id: j.id, name: j.name, trade: j.trade || "", estCost: N(j.estCost), estHours: N(j.estHours) }); // pins never leave the server (except emp-list, which the boss unlocks with a JOB code)
 const empByPin = (emps, pin) => (emps || []).find((e) => e.active !== false && e.pin === pin) || null;
@@ -79,6 +86,14 @@ export default async (req) => {
         if (!canLog(job, emps, pin)) return json({ error: "not found" }, 404); // wrong pin reads as missing
         const entries = (await store.get("log:" + jobId, { type: "json" })) || [];
         return json({ job: pubJob(job), entries });
+      }
+      if (op === "co-img") {
+        const jobId = S(url.searchParams.get("job"), 40);
+        const job = jobs.find((j) => j.id === jobId);
+        if (!canLog(job, emps, pin)) return json({ error: "not found" }, 404);
+        const imgs = (await store.get("cophoto:" + jobId, { type: "json" })) || [];
+        const coId = S(url.searchParams.get("co"), 40);
+        return json({ images: coId ? imgs.filter((x) => x.coId === coId) : imgs });
       }
       if (op === "emp-list") {
         // BOSS VIEW: unlocked by a JOB code (the main app holds those) — an employee's personal
@@ -125,6 +140,25 @@ export default async (req) => {
       if (idx >= 0) emps[idx] = rec; else emps.push(rec);
       await store.setJSON("employees", emps);
       return json({ employee: rec });
+    }
+
+    if (op === "co-img") {
+      // CO photos + signature images: their own key (cophoto:<jobId>) because the log's 8KB/entry
+      // cap can't hold an image. Append-only like everything else; 300KB/call, 40 images/CO-set.
+      const jobId = S(body.jobId, 40); const pin = S(body.pin, 40);
+      const jobsI = (await store.get("jobs", { type: "json" })) || [];
+      const empsI = (await store.get("employees", { type: "json" })) || [];
+      const jobI = jobsI.find((j) => j.id === jobId);
+      if (!canLog(jobI, empsI, pin)) return json({ error: "not found" }, 404);
+      const img = body.image || {};
+      const data = S(img.data, 300 * 1024);
+      if (!data || !img.id) return json({ error: "image id + data required" }, 400);
+      const key = "cophoto:" + jobId;
+      const cur = (await store.get(key, { type: "json" })) || [];
+      if (cur.some((x) => x.id === img.id)) return json({ ok: true, dup: true });
+      const rec = { id: S(img.id, 40), coId: S(img.coId, 40), itemId: S(img.itemId, 40), kind: S(img.kind, 20) || "photo", caption: S(img.caption, 160), phase: S(img.phase, 12), visible: img.visible !== false, by: S(img.by, 80), at: new Date().toISOString(), data: data };
+      await store.setJSON(key, cur.concat([rec]).slice(-200));
+      return json({ ok: true, id: rec.id });
     }
 
     if (op === "close") {
