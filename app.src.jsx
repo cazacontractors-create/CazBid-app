@@ -1983,13 +1983,20 @@ function cjVerdict(plan, est, act) {
 const CO_STATUSES = ["draft", "in-progress", "internal-review", "customer-review", "sent", "approved", "declined", "work-complete", "ready-to-invoice", "invoiced", "closed"];
 const CO_NEXT = { draft: "Add items, labor and materials", "in-progress": "Send for internal review", "internal-review": "Price it and send to the customer", "customer-review": "Collect a signature or send for approval", sent: "Waiting on the customer", approved: "Do the work, then mark complete", declined: "Revise or close it out", "work-complete": "Mark ready to invoice", "ready-to-invoice": "Convert to an invoice", invoiced: "Close it out", closed: "" };
 const CO_COST_CATS = ["Material", "Subcontractor", "Equipment", "Permit/Fee", "Other"];
+const CO_APPROVED = ["approved", "work-complete", "ready-to-invoice", "invoiced", "closed"]; // the statuses job costing counts
 const coRid = () => "co" + Math.random().toString(36).slice(2, 9);
 // Fold an ordered event list into CO state. Pure — every consumer (screen, PDFs, totals, the
 // mirror into job.changeOrders) reads this one function, so they can never disagree.
-function foldCO(events, coId) {
+// upToRev: fold ONLY through the signature that closed that revision. This is what actually
+// makes a signed revision immutable — without the bound, later events would flow into a fold
+// still labelled with the signed revision number (a customer could be shown different numbers
+// under a document they already signed).
+function foldCO(events, coId, upToRev) {
   const evs = (events || []).filter((e) => e && e.kind === "coev" && e.coId === coId);
-  const co = { id: coId, num: "", title: "", desc: "", createdBy: "", createdAt: "", status: "draft", items: [], labor: [], mats: [], notes: [], signatures: [], revision: 1, lockedThrough: 0, pricing: { mode: "margin", margin: null, markup: null, lump: 0 }, activity: [], voided: {} };
+  let stopped = false;
+  const co = { id: coId, num: "", title: "", desc: "", createdBy: "", createdAt: "", status: "draft", items: [], labor: [], mats: [], notes: [], signatures: [], revision: 1, lockedThrough: 0, pricing: { mode: "margin", margin: null, markup: null, lump: 0 }, activity: [], voided: {}, imgVis: {} };
   evs.forEach((e) => {
+    if (stopped) return;
     const who = e.crewName || e.by || "office";
     const when = e.receivedAt || e.at || "";
     const act = (what) => co.activity.push({ at: when, who: who, what: what, evt: e.evt });
@@ -2016,12 +2023,15 @@ function foldCO(events, coId) {
         co.mats.push({ id: e.id, itemId: e.itemId || "", name: e.name || "", qty: num(e.qty) || 0, unit: e.unit || "", unitCost: num(e.unitCost) || 0, cat: CO_COST_CATS.indexOf(e.cat) >= 0 ? e.cat : "Material", ret: !!e.ret, supplier: e.supplier || "", stale: !!e.stale, by: who, at: when });
         act((e.ret ? "logged a return/credit: " : "added material: ") + String(e.name || "").slice(0, 40)); break;
       case "note": co.notes.push({ id: e.id, itemId: e.itemId || "", text: e.text || "", by: who, at: when }); act("added a note"); break;
+      case "img-vis": co.imgVis[e.imgId] = !!e.visible; act((e.visible ? "showed" : "hid") + " a photo on the customer copy"); break;
       case "status": co.status = CO_STATUSES.indexOf(e.status) >= 0 ? e.status : co.status; act("set status → " + e.status); break;
       case "price": co.pricing = { mode: e.mode || "margin", margin: e.margin != null ? num(e.margin) : co.pricing.margin, markup: e.markup != null ? num(e.markup) : co.pricing.markup, lump: e.lump != null ? num(e.lump) : co.pricing.lump }; act("set pricing (" + (e.mode || "margin") + ")"); break;
       case "sign":
         co.signatures.push({ id: e.id, signer: e.signer || "", revision: co.revision, sigId: e.sigId || "", note: e.note || "", by: who, at: when, device: e.device || "" });
-        co.lockedThrough = co.revision; co.revision += 1; // everything after starts a NEW revision; the signed one is frozen by construction
-        act("signed by " + (e.signer || "customer") + " — revision " + co.lockedThrough + " locked"); break;
+        co.lockedThrough = co.revision; co.revision += 1; // everything after starts a NEW revision
+        act("signed by " + (e.signer || "customer") + " — revision " + co.lockedThrough + " locked");
+        if (upToRev && co.lockedThrough >= upToRev) stopped = true; // FREEZE: nothing after this event enters a signed fold
+        break;
       default: break;
     }
   });
@@ -2044,14 +2054,17 @@ function coTotals(co, sellFn) {
   let price = 0;
   if (p.mode === "lump") price = num(p.lump) || 0;
   else if (p.mode === "markup") price = Math.round((cost * (1 + (num(p.markup) || 0) / 100)) / 25) * 25;
-  else price = (typeof sellFn === "function" && p.margin != null) ? sellFn(cost, num(p.margin)) : Math.round(cost / 25) * 25;
+  else if (typeof sellFn === "function" && p.margin != null) price = sellFn(cost, num(p.margin));
+  else price = 0; // margin never set — DO NOT price at cost; the UI/PDF flag it instead
+  const needsPrice = !(price > 0) && cost > 0;
   const profit = price - cost;
-  return { labor: Math.round(labor), mh: Math.round(mh * 10) / 10, mats: Math.round(mats), subs: Math.round(subs), equip: Math.round(equip), permits: Math.round(permits), other: Math.round(other), cost: Math.round(cost), price: Math.round(price), profit: Math.round(profit), marginPct: price > 0 ? Math.round(((price - cost) / price) * 100) : null, hasStale: (co.mats || []).some((m) => m.stale && !m.ret) };
+  const P = Math.round(price), C = Math.round(cost);
+  return { labor: Math.round(labor), mh: Math.round(mh * 10) / 10, mats: Math.round(mats), subs: Math.round(subs), equip: Math.round(equip), permits: Math.round(permits), other: Math.round(other), cost: C, price: P, profit: Math.round(profit), marginPct: P > 0 ? Math.round(((P - C) / P) * 100) : null, hasStale: (co.mats || []).some((m) => m.stale && !m.ret), needsPrice: needsPrice, upFactor: (C > 0 && P > 0) ? P / C : 1 };
 }
 // Mirror an APPROVED server CO into the legacy job.changeOrders shape so cjTotals/cjPlanVals —
 // and therefore every margin number in job costing — keep working untouched.
 function coToLegacy(co, t) {
-  return { id: "srv-" + co.id, date: String(co.createdAt || "").slice(0, 10) || new Date().toISOString().slice(0, 10), title: co.num ? (co.num + " · " + co.title) : co.title, description: co.desc || "", price: t.price, expMaterials: t.mats + t.subs + t.equip + t.permits + t.other, expLabor: t.labor, expManHours: t.mh, status: co.status === "approved" || co.status === "work-complete" || co.status === "ready-to-invoice" || co.status === "invoiced" || co.status === "closed" ? "approved" : "draft", approvedDate: (co.signatures[0] && String(co.signatures[0].at || "").slice(0, 10)) || null, approvedNote: co.signatures.length ? ("signed by " + co.signatures[co.signatures.length - 1].signer) : "", photo: null };
+  return { id: "srv-" + co.id, date: String(co.createdAt || "").slice(0, 10) || new Date().toISOString().slice(0, 10), title: co.num ? (co.num + " · " + co.title) : co.title, description: co.desc || "", price: t.price, expMaterials: t.mats + t.subs + t.equip + t.permits + t.other, expLabor: t.labor, expManHours: t.mh, status: CO_APPROVED.indexOf(co.status) >= 0 ? "approved" : "draft", approvedDate: (co.signatures[0] && String(co.signatures[0].at || "").slice(0, 10)) || null, approvedNote: co.signatures.length ? ("signed by " + co.signatures[co.signatures.length - 1].signer) : "", photo: null };
 }
 // ===== JOB AUTOPSY — when a job closes, compile its whole story into one dossier and have the
 // AI grade it: where it went right/wrong, root causes, and forward actions. Recommendations wire
@@ -5063,6 +5076,7 @@ function App() {
   const [coSigOpen, setCoSigOpen] = useState(false);
   const coSigRef = useRef(null);
   const coPhotoRef = useRef(null);
+  const coPhotoMode = useRef("photo");   // set at tap time, consumed once — coBusy is cleared by ANY async op
   const coDrawing = useRef(false);
   const coJobOf = () => costJobs.find((j) => j.id === (coOpen && coOpen.jobId)) || null;
   const coState = () => foldCO(coEvents, coOpen && coOpen.coId);
@@ -5156,19 +5170,27 @@ function App() {
     const job = coJobOf(); if (!job) return;
     setCoBusy("photo");
     try {
-      const thumb = await imageToJpeg(file, 900, 0.6);
+      let thumb = await imageToJpeg(file, 900, 0.55);
+      if (thumb.length > 240 * 1024) thumb = await dataUrlResize(thumb, 700, 0.5); // stay well under the endpoint's body cap
       const imgId = coRid();
-      await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: imgId, coId: coOpen.coId, kind: "photo", caption: "", phase: "during", visible: true, by: profC.name || "office", data: thumb } }) });
+      const rp = await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: imgId, coId: coOpen.coId, kind: "photo", caption: "", phase: "during", visible: true, by: profC.name || "office", data: thumb } }) });
+      const dp = await rp.json().catch(() => ({}));
+      if (!rp.ok) throw new Error((dp && dp.error) || "upload rejected");
       setCoImgs((c) => c.concat([{ id: imgId, coId: coOpen.coId, kind: "photo", caption: "", phase: "during", visible: true, data: thumb }]));
     } catch (e) { flash("Photo didn't upload — " + errMsg(e)); }
     setCoBusy("");
   };
-  const coImgVisible = async (img) => { setCoImgs((c) => c.map((x) => (x.id === img.id ? { ...x, visible: !x.visible } : x))); await coEv({ evt: "note", id: coRid(), text: "photo " + (img.visible ? "hidden from" : "shown to") + " the customer" }); };
+  const coImgVisible = async (img) => { const nv = !img.visible; setCoImgs((c) => c.map((x) => (x.id === img.id ? { ...x, visible: nv } : x))); await coEv({ evt: "img-vis", imgId: img.id, visible: nv }); };
+  // fold-resolved visibility beats the server record (which is append-only and can't be updated)
+  const coVisOf = (co, img) => (co.imgVis && Object.prototype.hasOwnProperty.call(co.imgVis, img.id)) ? !!co.imgVis[img.id] : img.visible !== false;
   // SIGNATURE — canvas capture; the image goes to the image store, the event locks the revision.
   const coSigStart = (e) => { const c = coSigRef.current; if (!c) return; coDrawing.current = true; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.strokeStyle = "#111"; ctx.beginPath(); ctx.moveTo(x, y); };
   const coSigMove = (e) => { if (!coDrawing.current) return; e.preventDefault(); const c = coSigRef.current; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineTo(x, y); ctx.stroke(); };
   const coSigEnd = () => { coDrawing.current = false; };
-  const coSigClear = () => { const c = coSigRef.current; if (c) c.getContext("2d").clearRect(0, 0, c.width, c.height); };
+  // A canvas is transparent; exporting to JPEG composites transparency onto BLACK. Paint real
+  // white pixels on mount and on clear so the saved/printed signature is ink on white.
+  const coSigPrime = (c) => { if (!c) return; const g = c.getContext("2d"); g.save(); g.globalCompositeOperation = "source-over"; g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.restore(); };
+  const coSigClear = () => { const c = coSigRef.current; if (c) { c.getContext("2d").clearRect(0, 0, c.width, c.height); coSigPrime(c); } };
   const coSaveSig = async (signer) => {
     const job = coJobOf(); const c = coSigRef.current;
     if (!job || !c) return;
@@ -5177,7 +5199,9 @@ function App() {
     try {
       const data = c.toDataURL("image/jpeg", 0.6);
       const sigId = coRid();
-      await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: sigId, coId: coOpen.coId, kind: "signature", caption: signer.trim(), visible: true, by: profC.name || "office", data: data } }) });
+      const rs = await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "co-img", jobId: job.id, pin: job.crewPin, image: { id: sigId, coId: coOpen.coId, kind: "signature", caption: signer.trim(), visible: true, by: profC.name || "office", data: data } }) });
+      const ds = await rs.json().catch(() => ({}));
+      if (!rs.ok) throw new Error((ds && ds.error) || "the signature image didn't upload — nothing was locked"); // never lock a revision around a missing signature
       setCoImgs((cur) => cur.concat([{ id: sigId, coId: coOpen.coId, kind: "signature", caption: signer.trim(), visible: true, data: data }]));
       await coEv({ evt: "sign", id: coRid(), signer: signer.trim(), sigId: sigId, device: "in-person" });
       await coEv({ evt: "status", status: "approved" });
@@ -8769,7 +8793,7 @@ function App() {
       {/* STALE PRICES "reprice run" print view — grouped supplier → trade; @media print isolates .stalesheet. */}
       {/* ===== CHANGE-ORDER MODULE — primary screen (spec 18). Direct child of .app so the
            print sheets below can isolate; every control is .no-print. ===== */}
-      {coOpen && (() => {
+      {coOpen && !coSheet && (() => {
         const job = coJobOf(); if (!job) return null;
         const co = coState(); const t = coTotals(co, sellOf);
         const imgs = coImgs.filter((x) => x.coId === co.id);
@@ -8805,18 +8829,19 @@ function App() {
                   <div><span className="hint">Price</span><br /><b style={{ color: "#14532d" }}>{$0(t.price)}</b></div>
                   <div><span className="hint">Profit</span><br /><b>{$0(t.profit)}</b> <span className="hint">{t.marginPct != null ? t.marginPct + "%" : ""}</span></div>
                 </div>
+                {t.needsPrice && <div className="no-print" style={{ marginTop: 6, padding: "6px 9px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 8, fontSize: 12, color: "#8A5A12" }}>⚠️ No price yet — set a target margin, markup or lump sum below. Cost so far: {$0(t.cost)}.</div>}
                 {t.hasStale && <div className="no-print" style={{ marginTop: 6, padding: "6px 9px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 8, fontSize: 12, color: "#8A5A12" }}>⚠️ A material here is priced off a stale book row — verify before sending.</div>}
                 {locked && <div className="no-print" style={{ marginTop: 6, padding: "6px 9px", background: "#F2FBF5", border: "1px solid #BFE6CC", borderRadius: 8, fontSize: 12, color: "#14532d" }}>🔒 Revision {co.lockedThrough} is signed and frozen. Anything added now becomes revision {co.revision}.</div>}
               </div>
               {/* QUICK ACTIONS */}
               <div className="no-print" style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-                <input ref={coPhotoRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ""; if (coBusy === "receipt") coScanReceipt(f); else coAddPhoto(f); }} />
+                <input ref={coPhotoRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={(e) => { const f = e.target.files && e.target.files[0]; e.target.value = ""; const mode = coPhotoMode.current; coPhotoMode.current = "photo"; if (mode === "receipt") coScanReceipt(f); else coAddPhoto(f); }} />
                 <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => setCoItemDraft({ desc: "", area: "", reason: "", who: "" })}>＋ Item</button>
                 <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => setCoLaborDraft({ itemId: "", mh: "", rate: rate, rateKind: "reg", crew: 1, note: "" })}>⏱ Labor</button>
                 <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => { setCoMatDraft(null); setCoMatPick({ q: "" }); }}>📗 Material</button>
-                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} disabled={coBusy === "ocr"} onClick={() => { setCoBusy("receipt"); setTimeout(() => coPhotoRef.current && coPhotoRef.current.click(), 30); }}>{coBusy === "ocr" ? "Reading…" : "🧾 Receipt"}</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} disabled={coBusy === "ocr"} onClick={() => { coPhotoMode.current = "receipt"; setTimeout(() => coPhotoRef.current && coPhotoRef.current.click(), 30); }}>{coBusy === "ocr" ? "Reading…" : "🧾 Receipt"}</button>
                 <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} onClick={() => setCoMatDraft({ name: "", qty: 1, unit: "lot", unitCost: 0, cat: "Subcontractor", ret: false, supplier: "", itemId: "" })}>🔧 Sub</button>
-                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} disabled={coBusy === "photo"} onClick={() => { setCoBusy(""); setTimeout(() => coPhotoRef.current && coPhotoRef.current.click(), 30); }}>📷 Photo</button>
+                <button className="btn ghost grow1" style={{ padding: "10px", fontSize: 13.5 }} disabled={coBusy === "photo"} onClick={() => { coPhotoMode.current = "photo"; setTimeout(() => coPhotoRef.current && coPhotoRef.current.click(), 30); }}>📷 Photo</button>
               </div>
               {/* PRICING */}
               <div className="no-print card" style={{ marginTop: 8 }}>
@@ -8860,6 +8885,15 @@ function App() {
                 </div>
               ); })}
               {!co.items.length && <p className="hint">No items yet — tap ＋ Item to add the first discovery.</p>}
+              {(() => { const gl = co.labor.filter((l) => !l.itemId), gm = co.mats.filter((m) => !m.itemId); if (!gl.length && !gm.length) return null; return (
+                <div className="card" style={{ marginTop: 6 }}>
+                  <b style={{ fontSize: 13.5 }}>Whole change order <span className="hint">not tied to one item</span></b>
+                  <div style={{ marginTop: 4, fontSize: 12 }}>
+                    {gl.map((l) => <div key={l.id} style={{ display: "flex", gap: 6 }}><span style={{ flex: 1 }}>⏱ {l.mh} MH × {$0(l.rate)}{l.rateKind !== "reg" ? " (" + l.rateKind + ")" : ""} <span className="hint">{l.by}{l.note ? " · " + l.note : ""}</span></span><b>{$0(l.mh * l.rate)}</b><button className="btn ghost no-print" style={{ padding: "0 6px" }} onClick={() => { if (window.confirm("Remove this labor entry? (kept in history)")) coEv({ evt: "void", targetId: l.id, reason: "removed by " + (profC.name || "office") }); }}>✕</button></div>)}
+                    {gm.map((m) => <div key={m.id} style={{ display: "flex", gap: 6 }}><span style={{ flex: 1 }}>{m.ret ? "↩" : "📦"} {m.name} — {m.qty} {m.unit} × {$0(m.unitCost)} <span className="hint">{m.cat}{m.stale ? " · ⚠️ stale price" : ""}</span></span><b style={{ color: m.ret ? "#b3261e" : undefined }}>{m.ret ? "−" : ""}{$0(m.qty * m.unitCost)}</b><button className="btn ghost no-print" style={{ padding: "0 6px" }} onClick={() => { if (window.confirm("Remove this line? (kept in history)")) coEv({ evt: "void", targetId: m.id, reason: "removed by " + (profC.name || "office") }); }}>✕</button></div>)}
+                  </div>
+                </div>
+              ); })()}
               {/* CO-LEVEL PHOTOS */}
               {imgs.filter((p) => p.kind !== "signature" && !p.itemId).length > 0 && (
                 <div style={{ marginTop: 10 }}>
@@ -8867,8 +8901,8 @@ function App() {
                   <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
                     {imgs.filter((p) => p.kind !== "signature" && !p.itemId).map((p) => (
                       <div key={p.id} style={{ position: "relative" }}>
-                        <img src={p.data} alt="" style={{ width: 74, height: 74, objectFit: "cover", borderRadius: 8, opacity: p.visible ? 1 : 0.55 }} />
-                        <button className="btn ghost no-print" style={{ position: "absolute", bottom: 2, right: 2, padding: "0 5px", fontSize: 10 }} title={p.visible ? "customer-visible" : "internal only"} onClick={() => coImgVisible(p)}>{p.visible ? "👁" : "🔒"}</button>
+                        <img src={p.data} alt="" style={{ width: 74, height: 74, objectFit: "cover", borderRadius: 8, opacity: coVisOf(co, p) ? 1 : 0.55 }} />
+                        <button className="btn ghost no-print" style={{ position: "absolute", bottom: 2, right: 2, padding: "0 5px", fontSize: 10 }} title={coVisOf(co, p) ? "customer-visible" : "internal only"} onClick={() => coImgVisible(Object.assign({}, p, { visible: coVisOf(co, p) }))}>{coVisOf(co, p) ? "👁" : "🔒"}</button>
                       </div>
                     ))}
                   </div>
@@ -8882,7 +8916,7 @@ function App() {
                   <button className="btn primary full" style={{ marginTop: 6 }} onClick={() => setCoSigOpen(true)}>✍️ Collect in-person signature</button>
                 ) : (
                   <div style={{ marginTop: 6 }}>
-                    <canvas ref={coSigRef} width={520} height={170} style={{ width: "100%", height: 170, border: "1.5px dashed #bcc7c0", borderRadius: 10, background: "#fff", touchAction: "none" }}
+                    <canvas ref={(el) => { coSigRef.current = el; if (el && !el.dataset.primed) { el.dataset.primed = "1"; coSigPrime(el); } }} width={520} height={170} style={{ width: "100%", height: 170, border: "1.5px dashed #bcc7c0", borderRadius: 10, background: "#fff", touchAction: "none" }}
                       onMouseDown={coSigStart} onMouseMove={coSigMove} onMouseUp={coSigEnd} onMouseLeave={coSigEnd}
                       onTouchStart={coSigStart} onTouchMove={coSigMove} onTouchEnd={coSigEnd} />
                     <input className="in" id="coSigner" placeholder="Customer name" style={{ marginTop: 6 }} />
@@ -8904,7 +8938,17 @@ function App() {
                   <button className="btn ghost grow1" onClick={() => coPrintSheet("customer")}>📄 Customer PDF</button>
                   <button className="btn ghost grow1" onClick={() => coPrintSheet("internal")}>🔒 Internal PDF</button>
                 </div>
-                <button className="btn primary full" style={{ marginTop: 6 }} onClick={() => { if (!sigs.length && !window.confirm("Nothing is signed yet. Push this to job costing anyway?")) return; coMirror(job, co, t); coEv({ evt: "status", status: co.status === "draft" ? "approved" : co.status }); flash("Pushed to job costing — it now adjusts the contract and margin."); }}>⇩ Push to job costing <span className="hint" style={{ color: "#fff", opacity: .85 }}>adjusts contract + figures</span></button>
+                <button className="btn primary full" style={{ marginTop: 6 }} onClick={async () => {
+                  if (t.needsPrice) { flash("Set a margin or price first — otherwise this pushes $0 into the contract."); return; }
+                  if (!sigs.length && !window.confirm("Nothing is signed yet. Push this to job costing anyway?")) return;
+                  // Pushing IS the assertion that this CO is on the contract, so resolve the
+                  // approved status FIRST and mirror THAT — mirroring the pre-push status wrote
+                  // "draft", which cjTotals ignores, so the contract silently never moved.
+                  const target = CO_APPROVED.indexOf(co.status) >= 0 ? co.status : "approved";
+                  await coEv({ evt: "status", status: target });
+                  coMirror(job, Object.assign({}, co, { status: target }), t);
+                  flash("Pushed to job costing — contract now " + $0(cjTotals(costJobsRef.current.find((x) => x.id === job.id) || job).contract) + ".");
+                }}>⇩ Push to job costing <span className="hint" style={{ color: "#fff", opacity: .85 }}>adjusts contract + figures</span></button>
                 {act.total > 0 && t.price > 0 && act.total > act.contract && <div style={{ marginTop: 6, padding: "6px 9px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 8, fontSize: 12, color: "#8A5A12" }}>⚠️ Job actuals ({$0(act.total)}) already exceed the contract ({$0(act.contract)}).</div>}
               </div>
               {/* ACTIVITY */}
@@ -8989,10 +9033,18 @@ function App() {
       {/* ===== CO PRINT SHEETS — same data, two documents (spec 14) ===== */}
       {coOpen && coSheet && (() => {
         const job = coJobOf(); if (!job) return null;
-        const co = coState(); const t = coTotals(co, sellOf);
-        const imgs = coImgs.filter((x) => x.coId === co.id);
         const cust = coSheet === "customer";
-        const shown = imgs.filter((p) => p.kind === "photo" && (cust ? p.visible : true));
+        const live = coState();
+        // A signed customer copy must reprint EXACTLY what was signed: fold bounded at that
+        // signature. Internal always shows current state.
+        const co = (cust && live.lockedThrough > 0) ? foldCO(coEvents, coOpen.coId, live.lockedThrough) : live;
+        const t = coTotals(co, sellOf);
+        const imgs = coImgs.filter((x) => x.coId === co.id);
+        const shown = imgs.filter((p) => p.kind === "photo" && (cust ? coVisOf(co, p) : true));
+        // Customer-facing money is the PRICE, allocated across lines — never raw cost under a
+        // marked-up total (that neither adds up nor keeps the margin private).
+        const F = cust ? t.upFactor : 1;
+        const cAmt = (v) => $0(v * F);
         const sigs = imgs.filter((p) => p.kind === "signature");
         return (
           <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 90, background: "#fff", overflowY: "auto" }}>
@@ -9003,7 +9055,7 @@ function App() {
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", borderBottom: "2px solid #14532d", paddingBottom: 8 }}>
                 <div><div style={{ fontSize: 20, fontWeight: 800 }}>{profC.company || "Caza Contractors"}</div><div className="hint">{[profC.base, profC.town].filter(Boolean).join(" · ")}</div></div>
-                <div style={{ textAlign: "right" }}><div style={{ fontWeight: 800 }}>CHANGE ORDER</div><div>{co.num} · rev {co.lockedThrough || co.revision}</div><div className="hint">{new Date().toISOString().slice(0, 10)}</div></div>
+                <div style={{ textAlign: "right" }}><div style={{ fontWeight: 800 }}>CHANGE ORDER</div><div>{co.num} · rev {cust && co.lockedThrough ? co.lockedThrough + " (signed)" : co.revision}</div><div className="hint">{new Date().toISOString().slice(0, 10)}</div></div>
               </div>
               {!cust && <div style={{ background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 6, padding: "4px 8px", fontSize: 11, fontWeight: 800, color: "#8A5A12", marginTop: 6 }}>INTERNAL — costs, rates and margin. Not for the customer.</div>}
               <div style={{ marginTop: 10 }}><b>Job:</b> {job.name}{job.address ? " · " + job.address : ""}<br /><b>Customer:</b> {job.customerName || "—"}</div>
@@ -9020,15 +9072,15 @@ function App() {
                     </div>
                   )}
                   {cust && <div style={{ fontSize: 12.5, marginTop: 2 }}>{Math.round(iL.reduce((a, l) => a + l.mh, 0) * 10) / 10} man-hours{mc > 0 ? " + materials" : ""}</div>}
-                  <div style={{ textAlign: "right", fontWeight: 700 }}>{$0(lc + mc)}</div>
+                  <div style={{ textAlign: "right", fontWeight: 700 }}>{cAmt(lc + mc)}</div>
                 </div>
               ); })}
               {shown.length > 0 && (<><div className="seclabel" style={{ marginTop: 12 }}>Photos</div><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>{shown.map((p) => <div key={p.id}><img src={p.data} alt="" style={{ width: 150, borderRadius: 6 }} />{p.caption ? <div className="hint">{p.caption}</div> : null}</div>)}</div></>)}
               <div className="seclabel" style={{ marginTop: 12 }}>Totals</div>
               <div className="card">
-                <div className="costrow"><span>Labor{cust ? "" : " (" + t.mh + " MH)"}</span><b>{$0(t.labor)}</b></div>
-                <div className="costrow"><span>Materials{!cust && t.mats < 0 ? " (net of returns)" : ""}</span><b>{$0(t.mats)}</b></div>
-                {(t.subs > 0 || t.equip > 0 || t.permits > 0 || t.other > 0) && <div className="costrow"><span>Subcontractor / equipment / fees</span><b>{$0(t.subs + t.equip + t.permits + t.other)}</b></div>}
+                <div className="costrow"><span>Labor{cust ? "" : " (" + t.mh + " MH)"}</span><b>{cAmt(t.labor)}</b></div>
+                <div className="costrow"><span>Materials{t.mats < 0 ? " (net of returns)" : ""}</span><b>{cAmt(t.mats)}</b></div>
+                {(t.subs > 0 || t.equip > 0 || t.permits > 0 || t.other > 0) && <div className="costrow"><span>Subcontractor / equipment / fees</span><b>{cAmt(t.subs + t.equip + t.permits + t.other)}</b></div>}
                 {!cust && <><div className="costrow"><span>COST</span><b>{$0(t.cost)}</b></div><div className="costrow"><span>Pricing basis</span><b>{co.pricing.mode === "margin" ? "target margin " + (co.pricing.margin || 0) + "%" : co.pricing.mode === "markup" ? "markup " + (co.pricing.markup || 0) + "%" : "lump sum"}</b></div><div className="costrow"><span>Gross profit</span><b>{$0(t.profit)}{t.marginPct != null ? " (" + t.marginPct + "%)" : ""}</b></div></>}
                 <div className="costrow" style={{ fontSize: 16, borderTop: "2px solid #14532d", paddingTop: 6 }}><span><b>TOTAL CHANGE ORDER</b></span><b>{$0(t.price)}</b></div>
               </div>

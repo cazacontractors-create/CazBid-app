@@ -106,9 +106,12 @@ export default async (req) => {
 
     if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
     const raw = await req.text();
-    if (raw.length > 100 * 1024) return json({ error: "body over 100KB" }, 400);
+    // co-img carries an image; everything else stays on the tight 100KB budget. (The old single
+    // 100KB gate silently rejected every real photo before co-img's own 300KB cap was reached.)
+    if (raw.length > 400 * 1024) return json({ error: "body too large" }, 400);
     let body; try { body = JSON.parse(raw || "{}"); } catch { return json({ error: "bad JSON" }, 400); }
     const op = S(body.op, 20);
+    if (op !== "co-img" && raw.length > 100 * 1024) return json({ error: "body over 100KB" }, 400);
 
     if (op === "setup") {
       const j = body.job || {};
