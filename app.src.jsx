@@ -5093,13 +5093,29 @@ function App() {
       return true;
     } catch (e) { flash("Saved here, not synced yet — " + errMsg(e)); return false; }
   };
+  // The CO record lives in the shared store (that's what lets the field contribute), which is
+  // keyed by job + code. Rather than making the user think about crew codes, provision one
+  // silently the first time they open a change order on an unlinked job.
+  const coEnsureLink = async (job) => {
+    if (job.crewPin) return job.crewPin;
+    const pin = ((String(job.name || "JOB").replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) || "JOB") + Math.floor(10 + Math.random() * 90)).toUpperCase();
+    const rec = job.estimateId ? estimates.find((e) => e.id === job.estimateId) : null;
+    const ev = rec ? cjEstVals(rec) : null;
+    const r = await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ op: "setup", job: { id: job.id, name: job.name, trade: job.trade || "", pin: pin, estCost: ev ? ev.total : ((num(job.planned && job.planned.mats) || 0) + (num(job.planned && job.planned.labor) || 0)), estHours: ev ? ev.mh : (num(job.planned && job.planned.mh) || 0) } }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || "couldn't set up the shared record");
+    cjUpdate(job.id, (j) => { j.crewPin = pin; });
+    return pin;
+  };
   const coNewCO = async (job) => {
     const title = window.prompt("What's the change? (e.g. Replace rotted decking)");
     if (!title || !title.trim()) return;
+    if (!job.crewPin) { setCoBusy("link"); try { await coEnsureLink(job); job = Object.assign({}, job, { crewPin: (costJobsRef.current.find((x) => x.id === job.id) || {}).crewPin }); } catch (e) { setCoBusy(""); flash("Couldn't start it — " + errMsg(e)); return; } setCoBusy(""); }
     const coId = coRid();
     const n = new Set(coEvents.filter((e) => e.evt === "open").map((e) => e.num)).size + 1;
     const num = "CO-" + String(n).padStart(3, "0");
-    await coAppend(job, [{ coId: coId, evt: "open", num: num, title: title.trim(), desc: "" }]);
+    const jb = costJobsRef.current.find((x) => x.id === job.id) || job;
+    await coAppend(jb, [{ coId: coId, evt: "open", num: num, title: title.trim(), desc: "" }]);
     setCoOpen({ jobId: job.id, coId: coId });
   };
   const coEv = async (e) => { const job = coJobOf(); if (job) await coAppend(job, [Object.assign({ coId: coOpen.coId }, e)]); };
@@ -7149,7 +7165,7 @@ function App() {
                   <button className="btn ghost full" style={{ marginTop: 4 }} onClick={() => { setCjDraft(null); setCjPbPick(null); setCjEstPick(null); setCjCoDraft({ jobId: job.id, title: "", description: "", price: "", expMaterials: "", expLabor: "", expManHours: "", photo: null, status: "draft" }); }}>＋ Quick change order <span className="hint">one line, adjusts contract + figures</span></button>
                 )}
                 {/* CHANGE-ORDER MODULE — multi-item, shared with the field, signed + printable */}
-                {job.crewPin ? (
+                {(
                   <div style={{ marginTop: 6 }}>
                     {(() => {
                       const cos = [...new Set(coEvents.filter((e) => e.evt === "open").map((e) => e.coId))].map((id) => foldCO(coEvents, id));
@@ -7163,10 +7179,9 @@ function App() {
                         </button>
                       ); }) : null;
                     })()}
-                    <button className="btn ghost full" style={{ marginTop: 4 }} onClick={() => coNewCO(job)}>🧾 New multi-item change order <span className="hint">items · labor · materials · signature</span></button>
+                    <button className="btn primary full" style={{ marginTop: 4 }} disabled={coBusy === "link"} onClick={() => coNewCO(job)}>{coBusy === "link" ? "Setting it up…" : "🧾 New multi-item change order"} <span className="hint" style={{ color: coBusy === "link" ? undefined : "#fff", opacity: .85 }}>items · labor · materials · photos · signature · PDF</span></button>
+                    {!job.crewPin && <p className="hint" style={{ marginTop: 3 }}>Starting one also shares this job with the crew app so the field can add to it.</p>}
                   </div>
-                ) : (
-                  <p className="hint" style={{ marginTop: 4 }}>Link this job to the crew app (below) to use multi-item change orders the field can add to.</p>
                 )}
                 {/* ESTIMATE VS ACTUAL — the payoff: up to three columns, variance colored, verdict on top */}
                 {(act.total > 0 || bid) && (
