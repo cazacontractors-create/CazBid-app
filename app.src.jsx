@@ -1984,7 +1984,23 @@ const CO_STATUSES = ["draft", "in-progress", "internal-review", "customer-review
 const CO_NEXT = { draft: "Add items, labor and materials", "in-progress": "Send for internal review", "internal-review": "Price it and send to the customer", "customer-review": "Collect a signature or send for approval", sent: "Waiting on the customer", approved: "Do the work, then mark complete", declined: "Revise or close it out", "work-complete": "Mark ready to invoice", "ready-to-invoice": "Convert to an invoice", invoiced: "Close it out", closed: "" };
 const CO_COST_CATS = ["Material", "Subcontractor", "Equipment", "Permit/Fee", "Other"];
 const CO_APPROVED = ["approved", "work-complete", "ready-to-invoice", "invoiced", "closed"]; // the statuses job costing counts
+// Events that change WHAT the work is or WHAT it costs. Any one of them invalidates a release:
+// the number the field is holding in front of a customer has to be the number the office
+// published for THAT scope.
+const CO_SCOPE_EVTS = ["item", "item-edit", "labor", "mat", "void", "price"];
 const coRid = () => "co" + Math.random().toString(36).slice(2, 9);
+// The bottom-docked draft panels on the CO screen. They MUST cap their own height and scroll:
+// a fixed panel anchored to the bottom grows UPWARD, and whatever runs past the top of the
+// window is unreachable — nothing can scroll a position:fixed box that has no overflow of its
+// own. That was the bug: on a phone, or any short window, the panel's title and its Save/Cancel
+// row were simply gone. 85vh also leaves the sheet visible behind, so it reads as a sheet.
+const CO_DRAFT_BOX = {
+  position: "fixed", left: 0, right: 0, bottom: 0, zIndex: 90, maxWidth: 620, margin: "0 auto",
+  background: "#fff", borderTop: "2px solid #14532d", borderTopLeftRadius: 14, borderTopRightRadius: 14,
+  boxShadow: "0 -10px 30px rgba(16,24,40,.22)",
+  padding: 14, paddingBottom: "calc(14px + env(safe-area-inset-bottom))",
+  maxHeight: "85vh", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch",
+};
 // Fold an ordered event list into CO state. Pure — every consumer (screen, PDFs, totals, the
 // mirror into job.changeOrders) reads this one function, so they can never disagree.
 // upToRev: fold ONLY through the signature that closed that revision. This is what actually
@@ -1994,12 +2010,13 @@ const coRid = () => "co" + Math.random().toString(36).slice(2, 9);
 function foldCO(events, coId, upToRev) {
   const evs = (events || []).filter((e) => e && e.kind === "coev" && e.coId === coId);
   let stopped = false;
-  const co = { id: coId, num: "", title: "", desc: "", createdBy: "", createdAt: "", status: "draft", items: [], labor: [], mats: [], notes: [], signatures: [], revision: 1, lockedThrough: 0, pricing: { mode: "margin", margin: null, markup: null, lump: 0 }, activity: [], voided: {}, imgVis: {} };
+  const co = { id: coId, num: "", title: "", desc: "", createdBy: "", createdAt: "", status: "draft", items: [], labor: [], mats: [], notes: [], signatures: [], revision: 1, lockedThrough: 0, pricing: { mode: "margin", margin: null, markup: null, lump: 0 }, released: null, activity: [], voided: {}, imgVis: {} };
   evs.forEach((e) => {
     if (stopped) return;
     const who = e.crewName || e.by || "office";
     const when = e.receivedAt || e.at || "";
     const act = (what) => co.activity.push({ at: when, who: who, what: what, evt: e.evt });
+    if (co.released && CO_SCOPE_EVTS.indexOf(e.evt) >= 0) co.released.stale = true; // the released price no longer covers the work
     if (e.evt === "void") { co.voided[e.targetId] = { by: who, at: when, why: e.reason || "" }; act("removed an entry" + (e.reason ? " (" + e.reason + ")" : "")); return; }
     switch (e.evt) {
       case "open":
@@ -2026,8 +2043,16 @@ function foldCO(events, coId, upToRev) {
       case "img-vis": co.imgVis[e.imgId] = !!e.visible; act((e.visible ? "showed" : "hid") + " a photo on the customer copy"); break;
       case "status": co.status = CO_STATUSES.indexOf(e.status) >= 0 ? e.status : co.status; act("set status → " + e.status); break;
       case "price": co.pricing = { mode: e.mode || "margin", margin: e.margin != null ? num(e.margin) : co.pricing.margin, markup: e.markup != null ? num(e.markup) : co.pricing.markup, lump: e.lump != null ? num(e.lump) : co.pricing.lump }; act("set pricing (" + (e.mode || "margin") + ")"); break;
+      // RELEASE — the office publishes ONE authoritative customer price so the field can collect a
+      // signature. The crew app renders this number and never derives its own: crew-logged labor
+      // carries rate 0 (the office applies rates), so a field-side calculation would understate the
+      // work and the customer would sign the wrong number. price <= 0 revokes.
+      case "release":
+        co.released = num(e.price) > 0 ? { price: num(e.price), rev: co.revision, by: who, at: when, stale: false } : null;
+        act(co.released ? ("released to the field for signature at $" + Math.round(co.released.price).toLocaleString()) : "pulled the field signature back"); break;
       case "sign":
         co.signatures.push({ id: e.id, signer: e.signer || "", revision: co.revision, sigId: e.sigId || "", note: e.note || "", by: who, at: when, device: e.device || "" });
+        co.released = null; // a release is spent by the signature it authorized
         co.lockedThrough = co.revision; co.revision += 1; // everything after starts a NEW revision
         act("signed by " + (e.signer || "customer") + " — revision " + co.lockedThrough + " locked");
         if (upToRev && co.lockedThrough >= upToRev) stopped = true; // FREEZE: nothing after this event enters a signed fold
@@ -5078,6 +5103,7 @@ function App() {
   const coPhotoRef = useRef(null);
   const coPhotoMode = useRef("photo");   // set at tap time, consumed once — coBusy is cleared by ANY async op
   const coDrawing = useRef(false);
+  const coSigInked = useRef(false);   // a blank white canvas is a valid JPEG — never lock a revision around one
   const coJobOf = () => costJobs.find((j) => j.id === (coOpen && coOpen.jobId)) || null;
   const coState = () => foldCO(coEvents, coOpen && coOpen.coId);
   const coRate = (job) => cazaCrewRate((job && (job.trade || job.name)) || "", "", profC.cazaManual) || burdenedRateFloor((job && job.trade) || "", "") || 50;
@@ -5184,17 +5210,25 @@ function App() {
   // fold-resolved visibility beats the server record (which is append-only and can't be updated)
   const coVisOf = (co, img) => (co.imgVis && Object.prototype.hasOwnProperty.call(co.imgVis, img.id)) ? !!co.imgVis[img.id] : img.visible !== false;
   // SIGNATURE — canvas capture; the image goes to the image store, the event locks the revision.
-  const coSigStart = (e) => { const c = coSigRef.current; if (!c) return; coDrawing.current = true; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.strokeStyle = "#111"; ctx.beginPath(); ctx.moveTo(x, y); };
+  const coSigStart = (e) => { const c = coSigRef.current; if (!c) return; coDrawing.current = true; coSigInked.current = true; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineWidth = 2.5; ctx.lineCap = "round"; ctx.strokeStyle = "#111"; ctx.beginPath(); ctx.moveTo(x, y); };
   const coSigMove = (e) => { if (!coDrawing.current) return; e.preventDefault(); const c = coSigRef.current; const r = c.getBoundingClientRect(); const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left, y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top; const ctx = c.getContext("2d"); ctx.lineTo(x, y); ctx.stroke(); };
   const coSigEnd = () => { coDrawing.current = false; };
   // A canvas is transparent; exporting to JPEG composites transparency onto BLACK. Paint real
   // white pixels on mount and on clear so the saved/printed signature is ink on white.
   const coSigPrime = (c) => { if (!c) return; const g = c.getContext("2d"); g.save(); g.globalCompositeOperation = "source-over"; g.fillStyle = "#fff"; g.fillRect(0, 0, c.width, c.height); g.restore(); };
-  const coSigClear = () => { const c = coSigRef.current; if (c) { c.getContext("2d").clearRect(0, 0, c.width, c.height); coSigPrime(c); } };
+  const coSigClear = () => { const c = coSigRef.current; if (c) { c.getContext("2d").clearRect(0, 0, c.width, c.height); coSigPrime(c); } coSigInked.current = false; };
+  // FIELD SIGNATURE — publish the price the crew app is allowed to put in front of a customer.
+  // The field never computes it (crew labor is logged at rate 0), so this stamped number is the
+  // only one it can show. price 0 revokes.
+  const coRelease = async (price) => {
+    await coEv({ evt: "release", price: num(price) || 0 });
+    flash(num(price) > 0 ? ("Released at " + $0(price) + " — the crew can collect the signature on their phone.") : "Pulled back — the field can't collect a signature now.");
+  };
   const coSaveSig = async (signer) => {
     const job = coJobOf(); const c = coSigRef.current;
     if (!job || !c) return;
     if (!signer || !signer.trim()) { flash("Customer name, please."); return; }
+    if (!coSigInked.current) { flash("Have them sign in the box first — that's a blank signature."); return; }
     setCoBusy("sign");
     try {
       const data = c.toDataURL("image/jpeg", 0.6);
@@ -8803,8 +8837,10 @@ function App() {
         const itemsOf = (id) => ({ labor: co.labor.filter((l) => l.itemId === id), mats: co.mats.filter((m) => m.itemId === id), photos: imgs.filter((p) => p.itemId === id && p.kind === "photo") });
         const act = cjTotals(job);
         return (
-          <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 82, background: "#f4f6f8", overflowY: "auto" }}>
-            <div style={{ maxWidth: 620, margin: "0 auto", padding: 14 }}>
+          <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 82, background: "#f4f6f8", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch" }}>
+            {/* viewport-fit=cover means a standalone PWA draws under the notch — without the inset
+                the header row (← Job, ↻) sits behind the status bar and can't be tapped. */}
+            <div style={{ maxWidth: 620, margin: "0 auto", padding: 14, paddingTop: "calc(14px + env(safe-area-inset-top))" }}>
               {/* HEADER */}
               <div className="no-print" style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <button className="btn ghost" style={{ padding: "4px 10px" }} onClick={() => { setCoOpen(null); setCoSheet(""); }}>← Job</button>
@@ -8911,9 +8947,34 @@ function App() {
               {/* SIGNATURE */}
               <div className="no-print card" style={{ marginTop: 10 }}>
                 <div className="hint" style={{ fontWeight: 700 }}>Customer approval</div>
-                {sigs.map((s) => <div key={s.id} style={{ marginTop: 4 }}><img src={s.data} alt="" style={{ maxWidth: 220, border: "1px solid #eee", borderRadius: 6 }} /><div className="hint">signed by {s.caption} · {String(s.at).slice(0, 10)}</div></div>)}
+                {sigs.map((s) => <div key={s.id} style={{ marginTop: 4 }}><img src={s.data} alt="" style={{ maxWidth: 220, border: "1px solid #eee", borderRadius: 6 }} /><div className="hint">signed by {s.caption} · {String(s.at).slice(0, 10)}{s.by ? " · collected by " + s.by : ""}</div></div>)}
+                {/* FIELD SIGNATURE — the customer is usually standing next to the foreman, not you.
+                    Releasing publishes ONE price the crew app may show; it can't derive its own. */}
+                {(() => {
+                  const rel = co.released;
+                  if (rel && !rel.stale) return (
+                    <div style={{ marginTop: 6, padding: "8px 10px", background: "#F2FBF5", border: "1px solid #BFE6CC", borderRadius: 10, fontSize: 12.5, color: "#14532d" }}>
+                      📲 <b>Released to the field at {$0(rel.price)}</b> — the crew can collect the signature on their phone. They see this price and nothing else about the money.
+                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                        <button className="btn ghost" style={{ padding: "3px 10px", fontSize: 12 }} onClick={() => coRelease(0)}>Pull it back</button>
+                        {Math.round(rel.price) !== t.price && t.price > 0 && <button className="btn ghost" style={{ padding: "3px 10px", fontSize: 12 }} onClick={() => coRelease(t.price)}>Update to {$0(t.price)}</button>}
+                      </div>
+                    </div>
+                  );
+                  if (rel && rel.stale) return (
+                    <div style={{ marginTop: 6, padding: "8px 10px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 10, fontSize: 12.5, color: "#8A5A12" }}>
+                      ⚠️ You released {$0(rel.price)}, but the work has changed since — the field can't collect a signature until you release again.
+                      <div style={{ marginTop: 6 }}><button className="btn ghost" style={{ padding: "3px 10px", fontSize: 12 }} disabled={t.needsPrice} onClick={() => coRelease(t.price)}>Release {$0(t.price)}</button></div>
+                    </div>
+                  );
+                  return (
+                    <button className="btn ghost full" style={{ marginTop: 6 }} disabled={t.needsPrice} onClick={() => coRelease(t.price)}>
+                      📲 Let the field collect this signature {t.needsPrice ? <span className="hint">price it first</span> : <span className="hint">at {$0(t.price)}</span>}
+                    </button>
+                  );
+                })()}
                 {!coSigOpen ? (
-                  <button className="btn primary full" style={{ marginTop: 6 }} onClick={() => setCoSigOpen(true)}>✍️ Collect in-person signature</button>
+                  <button className="btn primary full" style={{ marginTop: 6 }} onClick={() => { coSigInked.current = false; setCoSigOpen(true); }}>✍️ Collect in-person signature</button>
                 ) : (
                   <div style={{ marginTop: 6 }}>
                     <canvas ref={(el) => { coSigRef.current = el; if (el && !el.dataset.primed) { el.dataset.primed = "1"; coSigPrime(el); } }} width={520} height={170} style={{ width: "100%", height: 170, border: "1.5px dashed #bcc7c0", borderRadius: 10, background: "#fff", touchAction: "none" }}
@@ -8960,11 +9021,13 @@ function App() {
                   </div>
                 ))}
               </div>
-              <div style={{ height: 30 }}></div>
+              {/* clear the docked draft panel — otherwise the rows underneath it can never be
+                  scrolled into view while a form is open */}
+              <div style={{ height: (coItemDraft || coLaborDraft || coMatDraft || coMatPick) ? "72vh" : 30 }}></div>
             </div>
-            {/* ---- DRAFT FORMS (overlay) ---- */}
+            {/* ---- DRAFT FORMS (bottom-docked, self-scrolling — see CO_DRAFT_BOX) ---- */}
             {coItemDraft && (
-              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#fff", borderTop: "2px solid #14532d", padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto" }}>
+              <div className="no-print" style={CO_DRAFT_BOX}>
                 <b>{coItemDraft.itemId ? "Edit item" : "New change item"}</b>
                 <label className="estf" style={{ marginTop: 4 }}><span>What's the work?</span><input value={coItemDraft.desc} onChange={(e) => setCoItemDraft({ ...coItemDraft, desc: e.target.value })} placeholder="Replace 12 sheets of rotted CDX" /></label>
                 <div className="estfields">
@@ -8976,7 +9039,7 @@ function App() {
               </div>
             )}
             {coLaborDraft && (
-              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#fff", borderTop: "2px solid #14532d", padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto" }}>
+              <div className="no-print" style={CO_DRAFT_BOX}>
                 <b>Labor</b> <span className="hint">man-hours × rate</span>
                 <div className="estfields" style={{ marginTop: 4 }}>
                   <label className="estf"><span>Man-hours</span><input type="number" value={coLaborDraft.mh} onChange={(e) => setCoLaborDraft({ ...coLaborDraft, mh: e.target.value })} /></label>
@@ -8990,7 +9053,7 @@ function App() {
               </div>
             )}
             {coMatPick && !coMatDraft && (
-              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: "#fff", borderTop: "2px solid #14532d", padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto", maxHeight: "70vh", overflowY: "auto" }}>
+              <div className="no-print" style={CO_DRAFT_BOX}>
                 <b>Material</b> <span className="hint">from your price book</span>
                 <input className="in" style={{ marginTop: 4 }} value={coMatPick.q} onChange={(e) => setCoMatPick({ ...coMatPick, q: e.target.value })} placeholder="🔍 search…" />
                 {(() => { const q = (coMatPick.q || "").trim().toLowerCase(); const rows = (q ? contractorPriceBook().filter((b) => b.name.toLowerCase().includes(q)) : contractorPriceBook()).slice(0, 20);
@@ -9007,7 +9070,7 @@ function App() {
               </div>
             )}
             {coMatDraft && (
-              <div className="no-print" style={{ position: "fixed", left: 0, right: 0, bottom: 0, background: coMatDraft.ret ? "#FFF3F2" : "#fff", borderTop: "2px solid " + (coMatDraft.ret ? "#b3261e" : "#14532d"), padding: 14, zIndex: 90, maxWidth: 620, margin: "0 auto" }}>
+              <div className="no-print" style={{ ...CO_DRAFT_BOX, background: coMatDraft.ret ? "#FFF3F2" : "#fff", borderTop: "2px solid " + (coMatDraft.ret ? "#b3261e" : "#14532d") }}>
                 <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                   <b style={{ flex: 1 }}>{coMatDraft.fromReceipt ? "From the receipt — check it" : "Material / cost"}</b>
                   <button className="btn ghost" style={{ padding: "3px 10px", fontSize: 12, borderColor: !coMatDraft.ret ? "#14a04a" : undefined, fontWeight: !coMatDraft.ret ? 700 : 400 }} onClick={() => setCoMatDraft({ ...coMatDraft, ret: false })}>Purchase</button>
@@ -9047,8 +9110,9 @@ function App() {
         const cAmt = (v) => $0(v * F);
         const sigs = imgs.filter((p) => p.kind === "signature");
         return (
-          <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 90, background: "#fff", overflowY: "auto" }}>
-            <div style={{ maxWidth: 640, margin: "0 auto", padding: 16 }}>
+          <div className="cosheet" style={{ position: "fixed", inset: 0, zIndex: 90, background: "#fff", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch" }}>
+            {/* same notch inset as the CO screen — Close/Print sat under the status bar (env() is 0 in print) */}
+            <div style={{ maxWidth: 640, margin: "0 auto", padding: 16, paddingTop: "calc(16px + env(safe-area-inset-top))" }}>
               <div className="no-print" style={{ display: "flex", gap: 6, marginBottom: 10 }}>
                 <button className="btn ghost grow1" onClick={() => setCoSheet("")}>✕ Close</button>
                 <button className="btn primary grow1" onClick={() => coPrintSheet(coSheet)}>🖨 Print / Save PDF</button>
