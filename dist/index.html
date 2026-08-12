@@ -11816,6 +11816,384 @@ function App() {
       }
     }, 120);
   };
+  /* ===== WAREHOUSE INVENTORY =====
+     One shared running ledger of what's on the shelf. Office and crew see the SAME list — it
+     rides the crew endpoint's new inv-* ops. Nothing here ever writes a quantity: every count
+     is derived server-side from an append-only ledger, so the number can only move by a move
+     that is stamped with who made it. That is what makes a low-stock flag mean something and
+     what makes "it's walking out the door" a question you can actually answer. */
+  const IV_LANES = [["count", "Count", "boxes, sheets, buckets, pieces — whole units"], ["weight", "Weight", "loose fasteners — weigh the bucket"], ["roll", "Roll", "ice & water, felt — fractions of a roll"]];
+  // Thresholds: a sensible default per lane, editable per item. 0 means never flag it.
+  const ivDefaultReorder = (lane, unit) => lane === "weight" ? 250 : lane === "roll" ? 2 : String(unit || "").toLowerCase() === "sq" ? 3 : 2;
+  const [ivOpen, setIvOpen] = useState(false);
+  const [ivItems, setIvItems] = useState([]);
+  const [ivFeed, setIvFeed] = useState([]);
+  const [ivBusy, setIvBusy] = useState("");
+  const [ivQ, setIvQ] = useState("");
+  const [ivDraft, setIvDraft] = useState(null); // heard material, ALWAYS confirmed before it moves the count
+  const [ivItemDraft, setIvItemDraft] = useState(null);
+  const [ivAct, setIvAct] = useState(null); // {mode:"claim"|"recount"|"scale"|"learn", item, ...}
+  const [ivHist, setIvHist] = useState(null);
+  const ivPin = () => cjBossPin();
+  const ivFetch = async qs => {
+    const p = ivPin();
+    if (!p) return null;
+    const r = await fetch("/.netlify/functions/crew?" + qs + "&pin=" + encodeURIComponent(p));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d && d.error || "request failed");
+    return d;
+  };
+  const ivPost = async body => {
+    const p = ivPin();
+    if (!p) throw new Error("link a job to the crew app first — the warehouse unlocks with a job code");
+    const r = await fetch("/.netlify/functions/crew", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(Object.assign({
+        pin: p,
+        who: profC.name || "office"
+      }, body))
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d && d.error || "save failed");
+    return d;
+  };
+  const ivLoad = async () => {
+    if (!ivPin()) return;
+    setIvBusy("load");
+    try {
+      const d = await ivFetch("op=inv-list&cost=1");
+      if (d) setIvItems(d.items || []);
+      const f = await ivFetch("op=inv-recent");
+      if (f) setIvFeed(f.entries || []);
+    } catch (e) {
+      flash("Couldn't load the warehouse — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
+  // Link the price book so a claim can value itself when it lands on a job. Exact name first;
+  // a contains-match only when the name is long enough that it can't collide by accident.
+  const ivBookMatch = name => {
+    const nm = String(name || "").trim().toLowerCase();
+    if (!nm) return null;
+    const book = contractorPriceBook();
+    return book.find(x => x.name.toLowerCase() === nm) || (nm.length >= 6 ? book.find(x => x.name.toLowerCase().indexOf(nm) >= 0 || nm.indexOf(x.name.toLowerCase()) >= 0) : null) || null;
+  };
+  const IV_PROMPT = "You are logging warehouse material for a roofing and exteriors contractor. Turn what the person said into rows of material. Return ONLY raw JSON, no prose: {\"rows\":[{\"name\":\"what it is\",\"qty\":number,\"unit\":\"SQ or roll or sheet or box or ea or bundle or pallet or lb\",\"match\":\"the EXACT name from the known list when it is clearly the same material, otherwise an empty string\"}]}. Rules: quantities may be spoken as words or fractions — \"half a pallet\" is 0.5, \"a roll and a half\" is 1.5, \"two squares\" is qty 2 unit SQ, \"three rolls\" is qty 3 unit roll. One row per distinct material. If no quantity was said for a material, use 0. Never invent material that was not mentioned.";
+  const ivParse = async (text, spoken) => {
+    setIvBusy("parse");
+    try {
+      const known = ivItems.slice(0, 120).map(i => "- " + i.name + (i.aliases && i.aliases.length ? " (aka " + i.aliases.join(", ") + ")" : "") + " [" + (i.unit || "") + "]");
+      const msg = IV_PROMPT + (known.length ? "\n\nKNOWN ITEMS ON THE SHELF (match against these first):\n" + known.join("\n") : "") + "\n\nWHAT WAS SAID:\n" + text;
+      const out = await callClaude([{
+        role: "user",
+        content: msg
+      }], {
+        maxTokens: 700,
+        trade: ""
+      });
+      const d = parseJSON(out);
+      const rows = (Array.isArray(d.rows) ? d.rows : []).slice(0, 20).map(r => {
+        const byMatch = ivItems.find(i => i.name.toLowerCase() === String(r.match || "").toLowerCase());
+        const byName = ivItems.find(i => i.name.toLowerCase() === String(r.name || "").toLowerCase() || (i.aliases || []).some(a => String(a).toLowerCase() === String(r.name || "").toLowerCase()));
+        const m = byMatch || byName || null;
+        return {
+          key: coRid(),
+          name: m ? m.name : String(r.name || ""),
+          qty: num(r.qty),
+          unit: String(r.unit || (m ? m.unit : "")),
+          itemId: m ? m.id : "",
+          lane: m ? m.lane : "count"
+        };
+      }).filter(r => r.name);
+      if (!rows.length) {
+        flash("Didn't catch any material in that.");
+        setIvBusy("");
+        return;
+      }
+      // READ IT BACK. A misheard "ten squares" for "two squares" must never reach the shelf
+      // count unseen — the rows land editable and only an explicit tap commits them.
+      setIvDraft({
+        heard: text,
+        rows
+      });
+      if (spoken) {
+        try {
+          await speakAL("Got " + rows.length + " item" + (rows.length === 1 ? "" : "s") + ": " + rows.map(r => r.qty + " " + (r.unit || "") + " " + r.name).join(", ") + ". Check it and tap log in.");
+        } catch (e) {}
+      }
+    } catch (e) {
+      flash("Couldn't read that — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
+  const ivVoice = () => {
+    if (sessionRef.current) endVoiceSession(); // the one-shot recorder shares refs with the hands-free session
+    timerRecOnce(t => ivParse(t, true));
+  };
+  const ivApplyDraft = async () => {
+    const d = ivDraft;
+    if (!d) return;
+    const rows = (d.rows || []).filter(r => String(r.name || "").trim() && num(r.qty) > 0);
+    if (!rows.length) {
+      flash("Nothing with a quantity on it — put a number on a row or drop it.");
+      return;
+    }
+    setIvBusy("apply");
+    // Each row keeps a STABLE move id, and a newly created item's id is written back onto the row.
+    // So a half-failed apply can simply be tapped again: it reuses the items it already created
+    // instead of making doubles, and the server dedups any move that did land.
+    try {
+      const moves = [];
+      for (const r of rows) {
+        if (!r.itemId) {
+          // heard for the first time: define it, then log it in
+          const lane = r.lane || "count";
+          const bk = ivBookMatch(r.name);
+          const res = await ivPost({
+            op: "inv-item",
+            item: {
+              name: String(r.name).trim(),
+              lane,
+              unit: r.unit || (bk ? bk.unit : ""),
+              reorder: ivDefaultReorder(lane, r.unit),
+              bookRef: bk ? bk.name : "",
+              bookCost: bk ? bk.cost : 0
+            }
+          });
+          const newId = res && res.item ? res.item.id : "";
+          if (!newId) throw new Error("couldn't add " + r.name);
+          r.itemId = newId;
+          setIvDraft(cur => cur ? {
+            ...cur,
+            rows: cur.rows.map(x => x.key === r.key ? {
+              ...x,
+              itemId: newId
+            } : x)
+          } : cur);
+        }
+        if (!r.moveId) r.moveId = "wm" + coRid();
+        moves.push({
+          id: r.moveId,
+          itemId: r.itemId,
+          type: "logIn",
+          qty: num(r.qty),
+          method: "spoken",
+          note: String(d.heard || "").slice(0, 120)
+        });
+      }
+      if (moves.length) await ivPost({
+        op: "inv-move",
+        moves
+      });
+      setIvDraft(null);
+      await ivLoad();
+      flash(moves.length + " item" + (moves.length === 1 ? "" : "s") + " logged in.");
+    } catch (e) {
+      flash("Couldn't save — " + errMsg(e) + " Tap again to finish the rest.");
+    }
+    setIvBusy("");
+  };
+  // Takes the draft EXPLICITLY. Reading it off state and firing through setTimeout(fn, 0) would
+  // run this render's closure — the pre-edit draft — so "Retire" would have saved active:true.
+  const ivSaveItem = async draft => {
+    const d = draft || ivItemDraft;
+    if (!d || !String(d.name || "").trim()) {
+      flash("Name it first.");
+      return;
+    }
+    setIvBusy("act");
+    try {
+      await ivPost({
+        op: "inv-item",
+        item: {
+          id: d.id || "",
+          name: String(d.name).trim(),
+          lane: d.lane || "count",
+          unit: d.unit || "",
+          aliases: String(d.aliasText || "").split(",").map(s => s.trim()).filter(Boolean),
+          reorder: num(d.reorder),
+          tare: num(d.tare),
+          each: num(d.each),
+          perRoll: num(d.perRoll),
+          bookRef: d.bookRef || "",
+          bookCost: num(d.bookCost),
+          active: d.active !== false
+        }
+      });
+      setIvItemDraft(null);
+      await ivLoad();
+      flash("Saved.");
+    } catch (e) {
+      flash("Couldn't save — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
+  const ivMove = async (move, okMsg) => {
+    setIvBusy("act");
+    try {
+      const r = await ivPost({
+        op: "inv-move",
+        moves: [Object.assign({
+          id: "wm" + coRid()
+        }, move)]
+      });
+      setIvAct(null);
+      await ivLoad();
+      flash(typeof okMsg === "function" ? okMsg(r) : okMsg);
+    } catch (e) {
+      flash("Couldn't save — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
+  const ivActSave = async override => {
+    const a = override || ivAct;
+    if (!a) return;
+    const it = a.item;
+    if (a.mode === "claim") {
+      const q = num(a.qty);
+      // A bare checkmark lets the count drift — "some left" is not a number.
+      if (!(q > 0)) {
+        flash("How many? A checkmark isn't a count.");
+        return;
+      }
+      if (q > num(it.qty)) {
+        if (!window.confirm("The shelf only shows " + it.qty + " " + (it.unit || "") + ". Claim " + q + " anyway? (the count will go negative — recount after)")) return;
+      }
+      return ivMove({
+        itemId: it.id,
+        type: "claimOut",
+        qty: q,
+        method: "manual",
+        jobId: a.jobId || "",
+        note: a.note || ""
+      }, r => q + " " + (it.unit || "") + " " + it.name + " claimed" + (a.jobId ? (r.attached || []).length ? " — added to that job's material costs." : " — logged against the job, but there's no price on file so nothing was costed." : "."));
+    }
+    if (a.mode === "recount") {
+      const q = num(a.qty);
+      if (!(q >= 0)) {
+        flash("Enter what's actually there.");
+        return;
+      }
+      return ivMove({
+        itemId: it.id,
+        type: "recountAdjust",
+        qty: q,
+        method: "manual",
+        note: a.note || "physical recount"
+      }, "Recounted — " + it.name + " set to " + q + " " + (it.unit || "") + ".");
+    }
+    if (a.mode === "scale") {
+      const gross = num(a.gross),
+        tare = ivTareOf(a),
+        each = num(it.each);
+      if (!(each > 0)) {
+        flash("No each-weight yet — weigh a known count first (the button below).");
+        return;
+      }
+      if (!(gross > tare)) {
+        flash("Gross weight has to be more than the empty bucket (" + tare + ").");
+        return;
+      }
+      const q = Math.round((gross - tare) / each);
+      return ivMove({
+        itemId: it.id,
+        type: "recountAdjust",
+        qty: q,
+        method: "scale",
+        note: "approx from scale — " + gross + " gross less " + tare + " tare at " + each + " each"
+      }, "Approx " + q + " " + (it.unit || "") + " — weighed, not counted.");
+    }
+    if (a.mode === "learn") {
+      const gross = num(a.gross),
+        n = num(a.known),
+        tare = ivTareOf(a);
+      if (!(n > 0) || !(gross > tare)) {
+        flash("Put a known count on the scale and enter the gross weight.");
+        return;
+      }
+      const each = Math.round((gross - tare) / n * 100000) / 100000;
+      setIvBusy("act");
+      try {
+        await ivPost({
+          op: "inv-item",
+          item: {
+            id: it.id,
+            name: it.name,
+            lane: it.lane,
+            unit: it.unit,
+            each
+          }
+        });
+        setIvAct(null);
+        await ivLoad();
+        flash("Learned: one weighs " + each + ". Weighing the bucket will count it from now on.");
+      } catch (e) {
+        flash("Couldn't save — " + errMsg(e));
+      }
+      setIvBusy("");
+      return;
+    }
+  };
+  // The empty-bucket weight is a physical fact you establish AT the scale, so it's settable from
+  // the weigh panel — not buried in the item editor. Until it's saved, the typed value is still
+  // what the preview and the count use.
+  const ivTareOf = a => a && a.tareEdit != null && String(a.tareEdit) !== "" ? num(a.tareEdit) : num(a && a.item ? a.item.tare : 0);
+  const ivSetTare = async (it, tare) => {
+    setIvBusy("act");
+    try {
+      await ivPost({
+        op: "inv-item",
+        item: {
+          id: it.id,
+          name: it.name,
+          lane: it.lane,
+          unit: it.unit,
+          tare
+        }
+      });
+      await ivLoad();
+      setIvAct(a => a && a.item && a.item.id === it.id ? Object.assign({}, a, {
+        item: Object.assign({}, a.item, {
+          tare
+        }),
+        tareEdit: null
+      }) : a);
+      flash("Empty bucket saved as " + tare + ".");
+    } catch (e) {
+      flash("Couldn't save — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
+  const ivRebuild = async () => {
+    setIvBusy("act");
+    try {
+      const r = await ivPost({
+        op: "inv-rebuild"
+      });
+      await ivLoad();
+      const f = r && r.fixed || [];
+      flash(f.length ? "Fixed " + f.length + ": " + f.map(x => x.name + " " + x.was + " → " + x.now).join(", ") : "Checked all " + (r && r.checked || 0) + " — every count matches its history.");
+    } catch (e) {
+      flash("Couldn't rebuild — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
+  const ivHistory = async it => {
+    setIvBusy("hist");
+    try {
+      const d = await ivFetch("op=inv-log&item=" + encodeURIComponent(it.id));
+      setIvHist({
+        item: it,
+        entries: (d && d.entries || []).slice().reverse()
+      });
+    } catch (e) {
+      flash("Couldn't load the history — " + errMsg(e));
+    }
+    setIvBusy("");
+  };
   // JOB AUTOPSY — one Opus pass over the compiled dossier; result persists on the job.
   const [cjAutopsyBusy, setCjAutopsyBusy] = useState(null); // job id running
   const [cjCostsOpen, setCjCostsOpen] = useState(true); // entries list collapse (auto-collapses on receipt-heavy jobs)
@@ -15035,7 +15413,24 @@ function App() {
         flash("Couldn't remove — " + errMsg(e));
       }
     }
-  }, "✕ Remove")))))), cjOpen && (() => {
+  }, "✕ Remove")))))), !cjOpen && /*#__PURE__*/React.createElement("section", {
+    className: "card"
+  }, /*#__PURE__*/React.createElement("div", {
+    className: "h2"
+  }, "📦 Warehouse"), /*#__PURE__*/React.createElement("p", {
+    className: "hint"
+  }, "What's actually on the shelf, shared with the crew's phones. Talk material in, and it comes off the count as the guys claim it — so a low-stock flag means something."), /*#__PURE__*/React.createElement("button", {
+    className: "btn ghost full",
+    style: {
+      marginTop: 8
+    },
+    onClick: () => {
+      setIvOpen(true);
+      ivLoad();
+    }
+  }, "Open the warehouse ", ivItems.length > 0 && /*#__PURE__*/React.createElement("span", {
+    className: "hint"
+  }, ivItems.length, " item", ivItems.length === 1 ? "" : "s", ivItems.filter(i => i.low).length ? " · " + ivItems.filter(i => i.low).length + " to reorder" : ""))), cjOpen && (() => {
     const job = costJobs.find(j => j.id === cjOpen);
     if (!job) return null;
     const act = cjTotals(job);
@@ -20461,7 +20856,775 @@ function App() {
       flash("Saved — approved phases recorded.");
       setTimerView("");
     }
-  }, "Save audit"))))), coOpen && !coSheet && (() => {
+  }, "Save audit"))))), ivOpen && (() => {
+    const q = ivQ.trim().toLowerCase();
+    const list = ivItems.filter(i => !q || i.name.toLowerCase().indexOf(q) >= 0 || (i.aliases || []).some(a => String(a).toLowerCase().indexOf(q) >= 0));
+    const low = ivItems.filter(i => i.low);
+    const jobsForClaim = costJobs.filter(j => j.crewPin);
+    const laneChip = l => l === "weight" ? "⚖️" : l === "roll" ? "🧻" : "📦";
+    const drafting = !!(ivDraft || ivItemDraft || ivAct || ivHist);
+    return /*#__PURE__*/React.createElement("div", {
+      style: {
+        position: "fixed",
+        inset: 0,
+        zIndex: 82,
+        background: "#f4f6f8",
+        overflowY: "auto",
+        overscrollBehavior: "contain",
+        WebkitOverflowScrolling: "touch"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        maxWidth: 620,
+        margin: "0 auto",
+        padding: 14,
+        paddingTop: "calc(14px + env(safe-area-inset-top))"
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        gap: 8
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "4px 10px"
+      },
+      onClick: () => {
+        setIvOpen(false);
+        setIvDraft(null);
+        setIvAct(null);
+        setIvHist(null);
+        setIvItemDraft(null);
+      }
+    }, "← Back"), /*#__PURE__*/React.createElement("b", {
+      style: {
+        flex: 1,
+        minWidth: 0,
+        fontSize: 16
+      }
+    }, "📦 Warehouse"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "4px 10px"
+      },
+      disabled: ivBusy === "load",
+      onClick: ivLoad
+    }, ivBusy === "load" ? "…" : "↻")), !ivPin() ? /*#__PURE__*/React.createElement("div", {
+      className: "card",
+      style: {
+        marginTop: 10
+      }
+    }, /*#__PURE__*/React.createElement("b", null, "Link a job to the crew app first"), /*#__PURE__*/React.createElement("p", {
+      className: "hint",
+      style: {
+        marginTop: 4
+      }
+    }, "The warehouse is shared with your crew's phones, and it unlocks with a job crew code. Open 👷 Crew & codes on My Jobs and link any job — then this list works for everybody.")) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      className: "card",
+      style: {
+        marginTop: 10
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        fontWeight: 700
+      }
+    }, "Log material in"), /*#__PURE__*/React.createElement("button", {
+      className: "btn full " + (timerRec ? "primary" : "ghost"),
+      style: {
+        marginTop: 6,
+        padding: 14,
+        fontSize: 16
+      },
+      disabled: ivBusy === "parse",
+      onClick: ivVoice
+    }, timerRec ? "⏹ Stop — I'm listening…" : ivBusy === "parse" ? "Reading it back…" : "🎙 Talk it in"), /*#__PURE__*/React.createElement("p", {
+      className: "hint",
+      style: {
+        marginTop: 5
+      }
+    }, "Walk the shelf and say it plainly — “two squares of Landmark Pro charcoal, half a pallet of iso, three rolls of ice and water.” Nothing moves until you check the numbers."), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        marginTop: 6,
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost grow1",
+      style: {
+        padding: "8px 10px",
+        fontSize: 13
+      },
+      onClick: () => {
+        const t = window.prompt("Type what came in:");
+        if (t && t.trim()) ivParse(t.trim(), false);
+      }
+    }, "⌨️ Type it in"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost grow1",
+      style: {
+        padding: "8px 10px",
+        fontSize: 13
+      },
+      onClick: () => setIvItemDraft({
+        name: "",
+        lane: "count",
+        unit: "",
+        aliasText: "",
+        reorder: "",
+        tare: "",
+        each: "",
+        perRoll: "",
+        bookRef: "",
+        bookCost: ""
+      })
+    }, "＋ New item"))), low.length > 0 && /*#__PURE__*/React.createElement("div", {
+      style: {
+        marginTop: 8,
+        padding: "8px 10px",
+        background: "#FFF7E6",
+        border: "1px solid #F2C98A",
+        borderRadius: 10,
+        fontSize: 13,
+        color: "#8A5A12"
+      }
+    }, "⚠️ ", /*#__PURE__*/React.createElement("b", null, "Reorder:"), " ", low.map(i => i.name + " (" + i.qty + " " + (i.unit || "") + ")").join(" · ")), /*#__PURE__*/React.createElement("input", {
+      className: "in",
+      style: {
+        marginTop: 8
+      },
+      value: ivQ,
+      onChange: e => setIvQ(e.target.value),
+      placeholder: "🔍 search the shelf…"
+    }), /*#__PURE__*/React.createElement("div", {
+      className: "seclabel",
+      style: {
+        marginTop: 10
+      }
+    }, "On the shelf ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, ivItems.length, " item", ivItems.length === 1 ? "" : "s")), list.map(it => /*#__PURE__*/React.createElement("div", {
+      key: it.id,
+      className: "card",
+      style: {
+        marginTop: 6,
+        padding: 12,
+        borderColor: it.low ? "#F2C98A" : undefined
+      }
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "baseline",
+        gap: 8
+      }
+    }, /*#__PURE__*/React.createElement("b", {
+      style: {
+        flex: 1,
+        minWidth: 0,
+        fontSize: 14.5
+      }
+    }, laneChip(it.lane), " ", it.name), /*#__PURE__*/React.createElement("b", {
+      style: {
+        fontSize: 18,
+        color: it.qty <= 0 ? "#b3261e" : it.low ? "#8A5A12" : "#14532d"
+      }
+    }, it.qty), /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, it.unit)), /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        marginTop: 1
+      }
+    }, it.low ? "⚠️ at or below your reorder point (" + it.reorder + ")" : it.reorder > 0 ? "reorder at " + it.reorder : "no reorder point set", it.lane === "roll" && it.perRoll > 0 ? " · " + it.perRoll + " SQ per roll" : "", it.lane === "weight" && !(it.each > 0) ? " · ⚖️ no each-weight yet" : ""), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 5,
+        marginTop: 7,
+        flexWrap: "wrap"
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5
+      },
+      onClick: () => setIvAct({
+        mode: "claim",
+        item: it,
+        qty: "",
+        jobId: "",
+        note: ""
+      })
+    }, "Take some"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5
+      },
+      onClick: () => setIvAct({
+        mode: "logIn",
+        item: it,
+        qty: "",
+        note: ""
+      })
+    }, "+ Add"), it.lane === "weight" ? /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5
+      },
+      onClick: () => setIvAct({
+        mode: "scale",
+        item: it,
+        gross: "",
+        known: ""
+      })
+    }, "⚖️ Weigh") : /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5
+      },
+      onClick: () => setIvAct({
+        mode: "recount",
+        item: it,
+        qty: "",
+        note: ""
+      })
+    }, "Recount"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5
+      },
+      disabled: ivBusy === "hist",
+      onClick: () => ivHistory(it)
+    }, "History"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5
+      },
+      onClick: () => setIvItemDraft({
+        id: it.id,
+        name: it.name,
+        lane: it.lane,
+        unit: it.unit,
+        aliasText: (it.aliases || []).join(", "),
+        reorder: it.reorder,
+        tare: it.tare,
+        each: it.each,
+        perRoll: it.perRoll,
+        bookRef: it.bookRef || "",
+        bookCost: it.bookCost || "",
+        active: it.active
+      })
+    }, "Edit")))), !list.length && /*#__PURE__*/React.createElement("p", {
+      className: "hint"
+    }, ivItems.length ? "Nothing matches that." : "Nothing on the shelf yet — tap 🎙 Talk it in and walk the warehouse."), /*#__PURE__*/React.createElement("div", {
+      className: "seclabel",
+      style: {
+        marginTop: 14
+      }
+    }, "Lately ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, "every move, stamped")), /*#__PURE__*/React.createElement("div", {
+      className: "card"
+    }, ivFeed.slice(0, 40).map(e => {
+      const it = ivItems.find(x => x.id === e.itemId);
+      const jb = costJobs.find(j => j.id === e.jobId);
+      return /*#__PURE__*/React.createElement("div", {
+        key: e.id,
+        style: {
+          display: "flex",
+          gap: 7,
+          fontSize: 12.5,
+          padding: "4px 0",
+          borderBottom: "1px solid #f2f4f3"
+        }
+      }, /*#__PURE__*/React.createElement("b", {
+        style: {
+          minWidth: 66
+        }
+      }, e.who), /*#__PURE__*/React.createElement("span", {
+        style: {
+          flex: 1
+        }
+      }, e.type === "claimOut" ? "took " : e.type === "logIn" ? "added " : "recounted to ", /*#__PURE__*/React.createElement("b", null, e.qty), " ", it && it.unit || "", " ", it && it.name || "—", jb ? /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, " → ", jb.name) : null, e.method === "scale" ? /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, " · weighed (approx)") : null), /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, String(e.receivedAt || e.at).slice(5, 16).replace("T", " ")));
+    }), !ivFeed.length && /*#__PURE__*/React.createElement("p", {
+      className: "hint"
+    }, "No movement recorded yet.")), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost full",
+      style: {
+        marginTop: 8,
+        fontSize: 12.5,
+        padding: "7px 10px"
+      },
+      disabled: ivBusy === "act",
+      onClick: ivRebuild
+    }, "🧮 Count looks wrong? Rebuild every count from its history")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        height: drafting ? "72vh" : 30
+      }
+    })), ivDraft && /*#__PURE__*/React.createElement("div", {
+      style: CO_DRAFT_BOX
+    }, /*#__PURE__*/React.createElement("b", null, "Here's what I heard"), /*#__PURE__*/React.createElement("p", {
+      className: "hint",
+      style: {
+        marginTop: 2
+      }
+    }, "“", ivDraft.heard, "”"), ivDraft.rows.map((r, i) => /*#__PURE__*/React.createElement("div", {
+      key: r.key,
+      style: {
+        display: "flex",
+        gap: 5,
+        alignItems: "center",
+        marginTop: 6
+      }
+    }, /*#__PURE__*/React.createElement("input", {
+      className: "in",
+      style: {
+        flex: 1,
+        minWidth: 0
+      },
+      value: r.name,
+      onChange: e => setIvDraft({
+        ...ivDraft,
+        rows: ivDraft.rows.map((x, k) => k === i ? {
+          ...x,
+          name: e.target.value,
+          itemId: ""
+        } : x)
+      })
+    }), /*#__PURE__*/React.createElement("input", {
+      className: "in",
+      style: {
+        width: 74
+      },
+      type: "number",
+      step: "0.25",
+      value: r.qty,
+      onChange: e => setIvDraft({
+        ...ivDraft,
+        rows: ivDraft.rows.map((x, k) => k === i ? {
+          ...x,
+          qty: e.target.value
+        } : x)
+      })
+    }), /*#__PURE__*/React.createElement("input", {
+      className: "in",
+      style: {
+        width: 66
+      },
+      value: r.unit,
+      onChange: e => setIvDraft({
+        ...ivDraft,
+        rows: ivDraft.rows.map((x, k) => k === i ? {
+          ...x,
+          unit: e.target.value
+        } : x)
+      })
+    }), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "0 8px"
+      },
+      onClick: () => setIvDraft({
+        ...ivDraft,
+        rows: ivDraft.rows.filter((x, k) => k !== i)
+      })
+    }, "✕"))), ivDraft.rows.some(r => !r.itemId) && /*#__PURE__*/React.createElement("p", {
+      className: "hint",
+      style: {
+        marginTop: 6
+      }
+    }, "New to the shelf: ", ivDraft.rows.filter(r => !r.itemId).map(r => r.name).join(", "), " — these get added as items, priced from your book where the name matches."), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        marginTop: 9
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "btn primary grow1",
+      disabled: ivBusy === "apply",
+      onClick: ivApplyDraft
+    }, ivBusy === "apply" ? "Saving…" : "✓ Log it in"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      onClick: () => setIvDraft(null)
+    }, "Cancel"))), ivItemDraft && /*#__PURE__*/React.createElement("div", {
+      style: CO_DRAFT_BOX
+    }, /*#__PURE__*/React.createElement("b", null, ivItemDraft.id ? "Edit item" : "New item"), /*#__PURE__*/React.createElement("label", {
+      className: "estf",
+      style: {
+        marginTop: 4
+      }
+    }, /*#__PURE__*/React.createElement("span", null, "What is it?"), /*#__PURE__*/React.createElement("input", {
+      value: ivItemDraft.name,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        name: e.target.value
+      }),
+      placeholder: "Landmark Pro charcoal"
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        marginTop: 6,
+        fontWeight: 700
+      }
+    }, "How do you count it?"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 5,
+        marginTop: 3,
+        flexWrap: "wrap"
+      }
+    }, IV_LANES.map(([k, lbl, why]) => /*#__PURE__*/React.createElement("button", {
+      key: k,
+      className: "btn ghost",
+      style: {
+        padding: "5px 11px",
+        fontSize: 12.5,
+        borderColor: ivItemDraft.lane === k ? "#14a04a" : undefined,
+        fontWeight: ivItemDraft.lane === k ? 700 : 400
+      },
+      title: why,
+      onClick: () => setIvItemDraft({
+        ...ivItemDraft,
+        lane: k
+      })
+    }, lbl))), /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        marginTop: 3
+      }
+    }, (IV_LANES.find(l => l[0] === ivItemDraft.lane) || [])[2]), /*#__PURE__*/React.createElement("div", {
+      className: "estfields"
+    }, /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Unit"), /*#__PURE__*/React.createElement("input", {
+      value: ivItemDraft.unit,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        unit: e.target.value
+      }),
+      placeholder: ivItemDraft.lane === "roll" ? "roll" : "ea"
+    })), /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Reorder at"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      value: ivItemDraft.reorder,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        reorder: e.target.value
+      }),
+      placeholder: String(ivDefaultReorder(ivItemDraft.lane, ivItemDraft.unit))
+    })), ivItemDraft.lane === "weight" && /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Empty bucket (tare)"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: "0.01",
+      value: ivItemDraft.tare,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        tare: e.target.value
+      })
+    })), ivItemDraft.lane === "weight" && /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "One weighs"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: "0.00001",
+      value: ivItemDraft.each,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        each: e.target.value
+      })
+    })), ivItemDraft.lane === "roll" && /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Coverage per roll"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: "0.1",
+      value: ivItemDraft.perRoll,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        perRoll: e.target.value
+      }),
+      placeholder: "2"
+    }))), /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Also called ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, "comma separated — helps the mic match it")), /*#__PURE__*/React.createElement("input", {
+      value: ivItemDraft.aliasText,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        aliasText: e.target.value
+      }),
+      placeholder: "I&W, ice and water"
+    })), /*#__PURE__*/React.createElement("div", {
+      className: "estfields"
+    }, /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Price book row"), /*#__PURE__*/React.createElement("input", {
+      value: ivItemDraft.bookRef,
+      onChange: e => {
+        const b = ivBookMatch(e.target.value);
+        setIvItemDraft({
+          ...ivItemDraft,
+          bookRef: e.target.value,
+          bookCost: b ? b.cost : ivItemDraft.bookCost
+        });
+      },
+      placeholder: "match a book name"
+    })), /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "$ each ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, "values a claim on a job")), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: "0.01",
+      value: ivItemDraft.bookCost,
+      onChange: e => setIvItemDraft({
+        ...ivItemDraft,
+        bookCost: e.target.value
+      })
+    }))), !ivItemDraft.id && ivBookMatch(ivItemDraft.name) && !ivItemDraft.bookRef && /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost full",
+      style: {
+        marginTop: 6,
+        fontSize: 12.5,
+        padding: "6px 10px"
+      },
+      onClick: () => {
+        const b = ivBookMatch(ivItemDraft.name);
+        setIvItemDraft({
+          ...ivItemDraft,
+          bookRef: b.name,
+          bookCost: b.cost,
+          unit: ivItemDraft.unit || b.unit
+        });
+      }
+    }, "📗 Use your book price — ", ivBookMatch(ivItemDraft.name).name, " at ", $0(ivBookMatch(ivItemDraft.name).cost)), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        marginTop: 9
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "btn primary grow1",
+      disabled: ivBusy === "act",
+      onClick: ivSaveItem
+    }, ivBusy === "act" ? "Saving…" : "✓ Save"), ivItemDraft.id && /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      onClick: () => {
+        if (window.confirm("Take " + ivItemDraft.name + " off the shelf list? Its history is kept.")) ivSaveItem({
+          ...ivItemDraft,
+          active: false
+        });
+      }
+    }, "Retire"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      onClick: () => setIvItemDraft(null)
+    }, "Cancel"))), ivAct && /*#__PURE__*/React.createElement("div", {
+      style: CO_DRAFT_BOX
+    }, /*#__PURE__*/React.createElement("b", null, ivAct.mode === "claim" ? "Take " + ivAct.item.name : ivAct.mode === "logIn" ? "Add " + ivAct.item.name : ivAct.mode === "scale" ? "Weigh " + ivAct.item.name : "Recount " + ivAct.item.name), /*#__PURE__*/React.createElement("div", {
+      className: "hint"
+    }, "on the shelf now: ", ivAct.item.qty, " ", ivAct.item.unit), ivAct.mode === "scale" ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("div", {
+      className: "estfields",
+      style: {
+        marginTop: 4
+      }
+    }, /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Bucket on the scale"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: "0.01",
+      value: ivAct.gross,
+      onChange: e => setIvAct({
+        ...ivAct,
+        gross: e.target.value
+      }),
+      placeholder: "gross weight"
+    })), /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Empty bucket"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: "0.01",
+      value: ivAct.tareEdit != null ? ivAct.tareEdit : ivAct.item.tare,
+      onChange: e => setIvAct({
+        ...ivAct,
+        tareEdit: e.target.value
+      })
+    }))), /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        marginTop: 2
+      }
+    }, "Whatever your scale reads — pounds or kilos, just keep it the same for both."), ivAct.tareEdit != null && num(ivAct.tareEdit) !== num(ivAct.item.tare) && /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost full",
+      style: {
+        marginTop: 5,
+        padding: "6px 10px",
+        fontSize: 12.5
+      },
+      disabled: ivBusy === "act",
+      onClick: () => ivSetTare(ivAct.item, num(ivAct.tareEdit))
+    }, "Save ", num(ivAct.tareEdit), " as the empty-bucket weight"), num(ivAct.item.each) > 0 && num(ivAct.gross) > ivTareOf(ivAct) && /*#__PURE__*/React.createElement("div", {
+      style: {
+        fontWeight: 800,
+        marginTop: 5
+      }
+    }, "≈ ", Math.round((num(ivAct.gross) - ivTareOf(ivAct)) / num(ivAct.item.each)), " ", ivAct.item.unit, " ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, "approx — oil, dirt and mixed lengths nudge it")), !(num(ivAct.item.each) > 0) && /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        marginTop: 5,
+        color: "#8A5A12",
+        fontWeight: 700
+      }
+    }, "No each-weight on file yet. Put a known count on the scale and teach it:"), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        marginTop: 6,
+        alignItems: "end"
+      }
+    }, /*#__PURE__*/React.createElement("label", {
+      className: "estf",
+      style: {
+        flex: 1
+      }
+    }, /*#__PURE__*/React.createElement("span", null, "That's how many?"), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      value: ivAct.known,
+      onChange: e => setIvAct({
+        ...ivAct,
+        known: e.target.value
+      }),
+      placeholder: "100"
+    })), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      disabled: ivBusy === "act",
+      onClick: () => ivActSave({
+        ...ivAct,
+        mode: "learn"
+      })
+    }, "Teach it"))) : /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement("label", {
+      className: "estf",
+      style: {
+        marginTop: 4
+      }
+    }, /*#__PURE__*/React.createElement("span", null, "How many ", ivAct.item.unit ? "(" + ivAct.item.unit + ")" : ""), /*#__PURE__*/React.createElement("input", {
+      type: "number",
+      step: ivAct.item.lane === "roll" ? "0.25" : "1",
+      value: ivAct.qty,
+      onChange: e => setIvAct({
+        ...ivAct,
+        qty: e.target.value
+      }),
+      placeholder: ivAct.mode === "recount" ? "what's actually there" : ivAct.item.lane === "roll" ? "1.5" : "3"
+    })), ivAct.mode === "claim" && /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "For which job? ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, "optional — attaches it to that job's costs")), /*#__PURE__*/React.createElement("select", {
+      value: ivAct.jobId,
+      onChange: e => setIvAct({
+        ...ivAct,
+        jobId: e.target.value
+      })
+    }, /*#__PURE__*/React.createElement("option", {
+      value: ""
+    }, "— no job —"), jobsForClaim.map(j => /*#__PURE__*/React.createElement("option", {
+      key: j.id,
+      value: j.id
+    }, j.name)))), /*#__PURE__*/React.createElement("label", {
+      className: "estf"
+    }, /*#__PURE__*/React.createElement("span", null, "Note ", /*#__PURE__*/React.createElement("span", {
+      className: "hint"
+    }, "optional")), /*#__PURE__*/React.createElement("input", {
+      value: ivAct.note || "",
+      onChange: e => setIvAct({
+        ...ivAct,
+        note: e.target.value
+      })
+    })), ivAct.mode === "claim" && ivAct.jobId && !(num(ivAct.item.bookCost) > 0) && /*#__PURE__*/React.createElement("div", {
+      className: "hint",
+      style: {
+        color: "#8A5A12",
+        fontWeight: 700
+      }
+    }, "⚠️ No price on this item, so nothing will land in that job's costs — set “$ each” on the item to cost it.")), /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        gap: 6,
+        marginTop: 9
+      }
+    }, /*#__PURE__*/React.createElement("button", {
+      className: "btn primary grow1",
+      disabled: ivBusy === "act",
+      onClick: ivActSave
+    }, ivBusy === "act" ? "Saving…" : ivAct.mode === "claim" ? "✓ Take it" : ivAct.mode === "logIn" ? "✓ Add it" : "✓ Set the count"), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      onClick: () => setIvAct(null)
+    }, "Cancel"))), ivHist && /*#__PURE__*/React.createElement("div", {
+      style: CO_DRAFT_BOX
+    }, /*#__PURE__*/React.createElement("div", {
+      style: {
+        display: "flex",
+        alignItems: "baseline",
+        gap: 8
+      }
+    }, /*#__PURE__*/React.createElement("b", {
+      style: {
+        flex: 1
+      }
+    }, ivHist.item.name), /*#__PURE__*/React.createElement("button", {
+      className: "btn ghost",
+      style: {
+        padding: "2px 10px"
+      },
+      onClick: () => setIvHist(null)
+    }, "Close")), /*#__PURE__*/React.createElement("div", {
+      className: "hint"
+    }, "every move since it was first logged — nothing is ever deleted"), ivHist.entries.map(e => {
+      const jb = costJobs.find(j => j.id === e.jobId);
+      return /*#__PURE__*/React.createElement("div", {
+        key: e.id,
+        style: {
+          display: "flex",
+          gap: 7,
+          fontSize: 12.5,
+          padding: "4px 0",
+          borderBottom: "1px solid #f2f4f3"
+        }
+      }, /*#__PURE__*/React.createElement("b", {
+        style: {
+          minWidth: 66
+        }
+      }, e.who), /*#__PURE__*/React.createElement("span", {
+        style: {
+          flex: 1
+        }
+      }, e.type === "claimOut" ? "took " : e.type === "logIn" ? "added " : "recounted to ", /*#__PURE__*/React.createElement("b", null, e.qty), jb ? /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, " → ", jb.name) : null, e.note ? /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, " · ", e.note) : null), /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, String(e.receivedAt || e.at).slice(5, 16).replace("T", " ")));
+    }), !ivHist.entries.length && /*#__PURE__*/React.createElement("p", {
+      className: "hint"
+    }, "Nothing recorded yet.")));
+  })(), coOpen && !coSheet && (() => {
     const job = coJobOf();
     if (!job) return null;
     const co = coState();

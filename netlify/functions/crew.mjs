@@ -28,10 +28,18 @@
      log    { jobId, pin, entries:[...] } -> { ok, count } — APPEND-ONLY (audit trail:
             crew can add, never edit or delete). Caps: 50 entries/call, 100KB body,
             8KB per entry (receipt/CO photos stay in the crew app device, not here).
+     inv-item { pin, who, item }  -> create/edit a WAREHOUSE item definition (never its count)
+     inv-move { pin, who, moves:[{id,itemId,type,qty,method,jobId?,note?}] }
+            -> log IN / claim OUT / recount. Append-only, idempotent by move id. A claim with a
+               jobId also writes a `cost` entry into log:<jobId> so the main app's existing
+               "pull crew activity into job costing" flow attaches it — no new import path.
    GET ops:
      ?op=jobs&pin=...            -> { jobs } (same shape as join)
      ?op=log&job=<id>&pin=...    -> { job, entries } (crew refresh + the main app's
                                     later Crew Activity panel read the same way)
+     ?op=inv-list&pin=[&cost=1]  -> { items } (cost only for a JOB code — see pubItem)
+     ?op=inv-log&item=<id>&pin=  -> { itemId, qty, entries } (one item's full history)
+     ?op=inv-recent&pin=...      -> { entries } (capped feed: where material is going)
    ========================================================================== */
 import { getStore } from "@netlify/blobs";
 
@@ -54,6 +62,57 @@ const jobsForPin = (jobs, emps, pin) => {
   return { emp: null, jobs: jobs.filter((j) => j.active !== false && j.pin === pin) };
 };
 const canLog = (job, emps, pin) => !!job && (job.pin === pin || (() => { const e = empByPin(emps, pin); return !!(e && (e.jobIds || []).indexOf(job.id) >= 0); })());
+
+/* ---------------------------------------------------------------------------
+   WAREHOUSE INVENTORY (additive — new keys, new ops; nothing above changes)
+     inv:items      -> [{ id, name, aliases[], lane, unit, qty, reorder, tare, each,
+                          perRoll, bookRef, bookCost, active, createdAt, updatedAt, by }]
+                       `qty` is a MATERIALISED balance so the list read is one blob.
+     inv:log:<id>   -> that item's append-only ledger. Per ITEM, not one global blob, so two
+                       people claiming different material never contend for the same write.
+     inv:recent     -> capped feed (500) for "where is it walking off to". LOSSY BY DESIGN —
+                       the per-item ledgers are the audit trail and are never truncated.
+   The shelf is ONE shared list, not job-scoped: any valid crew credential (a job code or a
+   personal employee code) can read it and move material — that's the point, a guy checks the
+   shelf before driving out. Every move is stamped with who made it.
+--------------------------------------------------------------------------- */
+const INV_LANES = ["count", "weight", "roll"];
+const INV_TYPES = ["logIn", "claimOut", "recountAdjust", "opening"];
+const anyCrewCred = (jobs, emps, pin) => !!pin && (!!empByPin(emps, pin) || jobs.some((j) => j.active !== false && j.pin === pin));
+// The balance is DERIVED from the ledger, never arithmetic on a stored number — so a write that
+// loses a race can't silently corrupt a count. logIn adds, claimOut subtracts, and a recount or
+// opening SETS the count outright (the physical shelf always wins over the running total).
+const invFold = (entries) => {
+  let q = 0;
+  (entries || []).forEach((e) => {
+    if (!e) return;
+    if (e.type === "claimOut") q -= N(e.qty);
+    else if (e.type === "recountAdjust" || e.type === "opening") q = N(e.qty);
+    else q += N(e.qty);
+  });
+  return Math.round(q * 100) / 100;
+};
+// This store has no compare-and-swap. Read -> mutate -> write -> READ BACK: if our change isn't
+// in what comes back, another writer landed in between, so rebuild on top of THEIR version and
+// try again. `mutate` must be idempotent — everything here dedups by entry id, so it is.
+const rmw = async (store, key, mutate, landed) => {
+  let out = null;
+  for (let i = 0; i < 4; i++) {
+    const cur = (await store.get(key, { type: "json" })) || [];
+    await store.setJSON(key, mutate(Array.isArray(cur) ? cur : []));
+    out = (await store.get(key, { type: "json" })) || [];
+    if (landed(out)) return out;
+  }
+  return out;
+};
+// Money is OMITTED unless the caller asks for it with a job code (the office holds those). The
+// crew app never asks, so material cost is not merely hidden on those screens — it never reaches
+// the phone, which is how "the crew app shows no dollar figures" stays true by construction.
+const pubItem = (x, withCost) => {
+  const o = { id: x.id, name: x.name, aliases: x.aliases || [], lane: x.lane, unit: x.unit || "", qty: N(x.qty), reorder: N(x.reorder), tare: N(x.tare), each: N(x.each), perRoll: N(x.perRoll), active: x.active !== false, low: N(x.reorder) > 0 && N(x.qty) <= N(x.reorder), updatedAt: x.updatedAt || "" };
+  if (withCost) { o.bookRef = x.bookRef || ""; o.bookCost = N(x.bookCost); }
+  return o;
+};
 
 export default async (req) => {
   if (req.method === "OPTIONS") return new Response("", { status: 200, headers: CORS });
@@ -100,6 +159,34 @@ export default async (req) => {
         // code deliberately does NOT open the roster, so crew can't read each other's codes.
         if (!pin || !jobs.some((j) => j.pin === pin)) return json({ error: "a job crew code is required" }, 403);
         return json({ employees: emps.map((e) => ({ id: e.id, name: e.name, phone: e.phone || "", pin: e.pin, jobIds: e.jobIds || [], active: e.active !== false })) });
+      }
+      // ---- WAREHOUSE: one shared shelf, readable by anyone with a valid crew code ----
+      if (op === "inv-list") {
+        if (!anyCrewCred(jobs, emps, pin)) return json({ error: "a valid crew code is required" }, 403);
+        const items = (await store.get("inv:items", { type: "json" })) || [];
+        const all = url.searchParams.get("all") === "1";
+        const withCost = url.searchParams.get("cost") === "1" && jobs.some((j) => j.pin === pin);
+        return json({ items: items.filter((x) => all || x.active !== false).map((x) => pubItem(x, withCost)) });
+      }
+      if (op === "inv-log") {
+        if (!anyCrewCred(jobs, emps, pin)) return json({ error: "a valid crew code is required" }, 403);
+        const itemId = S(url.searchParams.get("item"), 40);
+        if (!itemId) return json({ error: "item required" }, 400);
+        const entries = (await store.get("inv:log:" + itemId, { type: "json" })) || [];
+        // SELF-HEAL. The ledger is the truth; inv:items.qty is a cache, and without CAS a write
+        // for item A can be clobbered by a concurrent write for item B. Opening an item's history
+        // is the natural moment to reconcile it, so drift can't outlive someone looking at it.
+        const real = invFold(entries);
+        const items = (await store.get("inv:items", { type: "json" })) || [];
+        const rec = items.find((x) => x.id === itemId);
+        const drifted = !!rec && N(rec.qty) !== real;
+        if (drifted) await rmw(store, "inv:items", (cur) => cur.map((x) => (x.id === itemId ? Object.assign({}, x, { qty: real }) : x)), (back) => { const r = back.find((x) => x.id === itemId); return !r || N(r.qty) === real; });
+        return json({ itemId, qty: real, healed: drifted, entries });
+      }
+      if (op === "inv-recent") {
+        if (!anyCrewCred(jobs, emps, pin)) return json({ error: "a valid crew code is required" }, 403);
+        const entries = (await store.get("inv:recent", { type: "json" })) || [];
+        return json({ entries: entries.slice(-200).reverse() });
       }
       return json({ error: "unknown op" }, 400);
     }
@@ -218,6 +305,142 @@ export default async (req) => {
       if (!clean.length) return json({ ok: true, count: 0 });
       await store.setJSON(key, existing.concat(clean));
       return json({ ok: true, count: clean.length });
+    }
+
+    if (op === "inv-item") {
+      // Create or edit an ITEM DEFINITION. Never sets qty — the count only ever moves through
+      // the ledger, so an edit to a name or a threshold can't quietly change what's on the shelf.
+      const pin = S(body.pin, 40);
+      const jobsI = (await store.get("jobs", { type: "json" })) || [];
+      const empsI = (await store.get("employees", { type: "json" })) || [];
+      if (!anyCrewCred(jobsI, empsI, pin)) return json({ error: "a valid crew code is required" }, 403);
+      const it = body.item || {};
+      const name = S(it.name, 120);
+      if (!name) return json({ error: "item name required" }, 400);
+      const lane = INV_LANES.indexOf(S(it.lane, 10)) >= 0 ? S(it.lane, 10) : "count";
+      const id = S(it.id, 40) || ("iv" + Date.now().toString(36) + rid().slice(0, 3));
+      const empI = empByPin(empsI, pin);
+      const who = empI ? empI.name : S(body.who, 80);
+      const now = new Date().toISOString();
+      const items = await rmw(store, "inv:items", (cur) => {
+        const arr = cur.slice();
+        const i = arr.findIndex((x) => x.id === id);
+        const p = i >= 0 ? arr[i] : null;
+        const keep = (v, prev, cast) => (v != null ? cast(v) : (p ? cast(prev) : cast(null)));
+        const rec = {
+          id, name, lane,
+          aliases: Array.isArray(it.aliases) ? it.aliases.map((a) => S(a, 60)).filter(Boolean).slice(0, 12) : (p ? p.aliases || [] : []),
+          unit: S(it.unit, 20) || (p && p.unit) || (lane === "roll" ? "roll" : "ea"),
+          qty: p ? N(p.qty) : 0,
+          reorder: keep(it.reorder, p && p.reorder, N),
+          tare: keep(it.tare, p && p.tare, N),
+          each: keep(it.each, p && p.each, N),
+          perRoll: keep(it.perRoll, p && p.perRoll, N),
+          bookRef: it.bookRef != null ? S(it.bookRef, 120) : (p ? p.bookRef || "" : ""),
+          bookCost: keep(it.bookCost, p && p.bookCost, N),
+          // Only an explicit `active` changes it. Omitting the field used to resurrect a retired
+          // item, so saving a tare from the weigh screen would put it back on everyone's shelf.
+          active: it.active != null ? it.active !== false : (p ? p.active !== false : true),
+          createdAt: (p && p.createdAt) || now, updatedAt: now, by: (p && p.by) || who,
+        };
+        if (i >= 0) arr[i] = rec; else arr.push(rec);
+        return arr;
+      }, (back) => back.some((x) => x.id === id && x.name === name && x.lane === lane && (x.active !== false) === (it.active !== false)));
+      const saved = (items || []).find((x) => x.id === id);
+      return json({ item: saved ? pubItem(saved, jobsI.some((j) => j.pin === pin)) : null });
+    }
+
+    if (op === "inv-rebuild") {
+      // Recompute EVERY balance from its ledger. The ledgers are append-only and never lost, so
+      // this can always restore the truth — the answer to "the count looks wrong" is one tap,
+      // not a recount of the whole warehouse.
+      const pin = S(body.pin, 40);
+      const jobsR = (await store.get("jobs", { type: "json" })) || [];
+      const empsR = (await store.get("employees", { type: "json" })) || [];
+      if (!anyCrewCred(jobsR, empsR, pin)) return json({ error: "a valid crew code is required" }, 403);
+      const items = (await store.get("inv:items", { type: "json" })) || [];
+      const real = {}; const fixed = [];
+      for (const it of items) {
+        const entries = (await store.get("inv:log:" + it.id, { type: "json" })) || [];
+        real[it.id] = invFold(entries);
+        if (N(it.qty) !== real[it.id]) fixed.push({ id: it.id, name: it.name, was: N(it.qty), now: real[it.id] });
+      }
+      if (fixed.length) await rmw(store, "inv:items", (cur) => cur.map((x) => (real[x.id] != null ? Object.assign({}, x, { qty: real[x.id] }) : x)),
+        (back) => back.every((x) => real[x.id] == null || N(x.qty) === real[x.id]));
+      return json({ ok: true, checked: items.length, fixed });
+    }
+
+    if (op === "inv-move") {
+      // Every movement of material: log IN, claim OUT, recount. APPEND-ONLY and idempotent by
+      // move id, so an offline phone can retry the same batch safely.
+      const pin = S(body.pin, 40);
+      const jobsM = (await store.get("jobs", { type: "json" })) || [];
+      const empsM = (await store.get("employees", { type: "json" })) || [];
+      if (!anyCrewCred(jobsM, empsM, pin)) return json({ error: "a valid crew code is required" }, 403);
+      const defs = (await store.get("inv:items", { type: "json" })) || [];
+      const moves = Array.isArray(body.moves) ? body.moves.slice(0, 50) : [];
+      if (!moves.length) return json({ error: "no moves" }, 400);
+      const now = new Date().toISOString();
+      // WHO moved it. A personal code identifies a person, so the SERVER stamps that name and
+      // ignores whatever the client claims — an audit trail you can type your way out of is
+      // worth nothing for finding a leak. A job code is shared by the whole crew, so there the
+      // name the app collected is genuinely all anyone has.
+      const empM = empByPin(empsM, pin);
+      const who = empM ? empM.name : (S(body.who, 80) || "crew");
+      const byItem = {}; const clean = [];
+      for (const m of moves) {
+        if (!m) continue;
+        const itemId = S(m.itemId, 40);
+        const type = INV_TYPES.indexOf(S(m.type, 20)) >= 0 ? S(m.type, 20) : "";
+        if (!itemId || !type || !defs.some((d) => d.id === itemId)) continue; // no ghost items
+        const qty = Math.round(N(m.qty) * 100) / 100;
+        if (qty < 0) continue;                                                // corrections are entries, not negatives
+        if (qty === 0 && type !== "recountAdjust" && type !== "opening") continue; // a move of nothing is not a move
+        const rec = { id: S(m.id, 40) || ("ie" + rid()), itemId, type, qty, method: S(m.method, 12) || "manual", who: empM ? empM.name : (S(m.who, 80) || who), jobId: S(m.jobId, 40), note: S(m.note, 200), at: S(m.at, 40) || now, receivedAt: now };
+        (byItem[itemId] = byItem[itemId] || []).push(rec);
+        clean.push(rec);
+      }
+      if (!clean.length) return json({ error: "nothing valid to record" }, 400);
+      const balances = {};
+      for (const itemId of Object.keys(byItem)) {
+        const add = byItem[itemId];
+        const after = await rmw(store, "inv:log:" + itemId, (cur) => {
+          const arr = cur.slice(); const seen = new Set(arr.map((e) => e.id));
+          add.forEach((e) => { if (!seen.has(e.id)) { seen.add(e.id); arr.push(e); } });
+          return arr;
+        }, (back) => add.every((e) => back.some((x) => x.id === e.id)));
+        balances[itemId] = invFold(after);
+      }
+      // materialised balances: recomputed from each ledger, never decremented in place
+      await rmw(store, "inv:items", (cur) => cur.map((x) => (balances[x.id] != null ? Object.assign({}, x, { qty: balances[x.id], updatedAt: now }) : x)),
+        (back) => Object.keys(balances).every((id) => { const r = back.find((x) => x.id === id); return !r || N(r.qty) === balances[id]; }));
+      await rmw(store, "inv:recent", (cur) => {
+        const arr = cur.slice(); const seen = new Set(arr.map((e) => e.id));
+        clean.forEach((e) => { if (!seen.has(e.id)) { seen.add(e.id); arr.push(e); } });
+        return arr.slice(-500);
+      }, (back) => clean.every((e) => back.some((x) => x.id === e.id)));
+
+      // JOB ATTACH — a claim against a job also lands in that job's crew log as a `cost` entry,
+      // so the main app's existing "pull crew activity into job costing" flow picks it up with
+      // no new import path and no change to cjPullCrew. Only when a job was actually PICKED and
+      // the material has a price on file; never guessed.
+      const attached = []; const unpriced = [];
+      for (const e of clean) {
+        if (e.type !== "claimOut" || !e.jobId) continue;
+        const d = defs.find((x) => x.id === e.itemId) || {};
+        const amount = Math.round(N(d.bookCost) * e.qty * 100) / 100;
+        const job = jobsM.find((j) => j.id === e.jobId);
+        if (!canLog(job, empsM, pin)) continue;               // not their job — the ledger entry still stands
+        if (!(amount > 0)) { unpriced.push(e.id); continue; }  // no price on file: don't invent one
+        const ok = await rmw(store, "log:" + e.jobId, (cur) => {
+          const arr = cur.slice();
+          if (arr.some((x) => x.id === "wh-" + e.id)) return arr;
+          arr.push({ id: "wh-" + e.id, kind: "cost", category: "Materials", amount, supplier: "Warehouse", note: e.qty + " " + (d.unit || "") + " " + (d.name || "material") + " pulled from the warehouse", date: String(e.at).slice(0, 10), source: "warehouse", crewName: e.who, crewPhone: "", at: e.at, receivedAt: now });
+          return arr;
+        }, (back) => back.some((x) => x.id === "wh-" + e.id));
+        if (ok) attached.push(e.id);
+      }
+      return json({ ok: true, count: clean.length, balances, attached, unpriced });
     }
 
     return json({ error: "unknown op" }, 400);
