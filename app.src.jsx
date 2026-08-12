@@ -5267,6 +5267,198 @@ function App() {
       try { setTimeout(() => window.print(), 60); } catch (e) { flash("Use Share → Print to save the PDF."); }
     }, 120);
   };
+  /* ===== WAREHOUSE INVENTORY =====
+     One shared running ledger of what's on the shelf. Office and crew see the SAME list — it
+     rides the crew endpoint's new inv-* ops. Nothing here ever writes a quantity: every count
+     is derived server-side from an append-only ledger, so the number can only move by a move
+     that is stamped with who made it. That is what makes a low-stock flag mean something and
+     what makes "it's walking out the door" a question you can actually answer. */
+  const IV_LANES = [["count", "Count", "boxes, sheets, buckets, pieces — whole units"], ["weight", "Weight", "loose fasteners — weigh the bucket"], ["roll", "Roll", "ice & water, felt — fractions of a roll"]];
+  // Thresholds: a sensible default per lane, editable per item. 0 means never flag it.
+  const ivDefaultReorder = (lane, unit) => (lane === "weight" ? 250 : lane === "roll" ? 2 : String(unit || "").toLowerCase() === "sq" ? 3 : 2);
+  const [ivOpen, setIvOpen] = useState(false);
+  const [ivItems, setIvItems] = useState([]);
+  const [ivFeed, setIvFeed] = useState([]);
+  const [ivBusy, setIvBusy] = useState("");
+  const [ivQ, setIvQ] = useState("");
+  const [ivDraft, setIvDraft] = useState(null);       // heard material, ALWAYS confirmed before it moves the count
+  const [ivItemDraft, setIvItemDraft] = useState(null);
+  const [ivAct, setIvAct] = useState(null);           // {mode:"claim"|"recount"|"scale"|"learn", item, ...}
+  const [ivHist, setIvHist] = useState(null);
+  const ivPin = () => cjBossPin();
+  const ivFetch = async (qs) => {
+    const p = ivPin(); if (!p) return null;
+    const r = await fetch("/.netlify/functions/crew?" + qs + "&pin=" + encodeURIComponent(p));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((d && d.error) || "request failed");
+    return d;
+  };
+  const ivPost = async (body) => {
+    const p = ivPin(); if (!p) throw new Error("link a job to the crew app first — the warehouse unlocks with a job code");
+    const r = await fetch("/.netlify/functions/crew", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ pin: p, who: profC.name || "office" }, body)) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((d && d.error) || "save failed");
+    return d;
+  };
+  const ivLoad = async () => {
+    if (!ivPin()) return;
+    setIvBusy("load");
+    try {
+      const d = await ivFetch("op=inv-list&cost=1"); if (d) setIvItems(d.items || []);
+      const f = await ivFetch("op=inv-recent"); if (f) setIvFeed(f.entries || []);
+    } catch (e) { flash("Couldn't load the warehouse — " + errMsg(e)); }
+    setIvBusy("");
+  };
+  // Link the price book so a claim can value itself when it lands on a job. Exact name first;
+  // a contains-match only when the name is long enough that it can't collide by accident.
+  const ivBookMatch = (name) => {
+    const nm = String(name || "").trim().toLowerCase(); if (!nm) return null;
+    const book = contractorPriceBook();
+    return book.find((x) => x.name.toLowerCase() === nm)
+      || (nm.length >= 6 ? book.find((x) => x.name.toLowerCase().indexOf(nm) >= 0 || nm.indexOf(x.name.toLowerCase()) >= 0) : null)
+      || null;
+  };
+  const IV_PROMPT = "You are logging warehouse material for a roofing and exteriors contractor. Turn what the person said into rows of material. Return ONLY raw JSON, no prose: {\"rows\":[{\"name\":\"what it is\",\"qty\":number,\"unit\":\"SQ or roll or sheet or box or ea or bundle or pallet or lb\",\"match\":\"the EXACT name from the known list when it is clearly the same material, otherwise an empty string\"}]}. Rules: quantities may be spoken as words or fractions — \"half a pallet\" is 0.5, \"a roll and a half\" is 1.5, \"two squares\" is qty 2 unit SQ, \"three rolls\" is qty 3 unit roll. One row per distinct material. If no quantity was said for a material, use 0. Never invent material that was not mentioned.";
+  const ivParse = async (text, spoken) => {
+    setIvBusy("parse");
+    try {
+      const known = ivItems.slice(0, 120).map((i) => "- " + i.name + (i.aliases && i.aliases.length ? " (aka " + i.aliases.join(", ") + ")" : "") + " [" + (i.unit || "") + "]");
+      const msg = IV_PROMPT + (known.length ? "\n\nKNOWN ITEMS ON THE SHELF (match against these first):\n" + known.join("\n") : "") + "\n\nWHAT WAS SAID:\n" + text;
+      const out = await callClaude([{ role: "user", content: msg }], { maxTokens: 700, trade: "" });
+      const d = parseJSON(out);
+      const rows = (Array.isArray(d.rows) ? d.rows : []).slice(0, 20).map((r) => {
+        const byMatch = ivItems.find((i) => i.name.toLowerCase() === String(r.match || "").toLowerCase());
+        const byName = ivItems.find((i) => i.name.toLowerCase() === String(r.name || "").toLowerCase() || (i.aliases || []).some((a) => String(a).toLowerCase() === String(r.name || "").toLowerCase()));
+        const m = byMatch || byName || null;
+        return { key: coRid(), name: m ? m.name : String(r.name || ""), qty: num(r.qty), unit: String(r.unit || (m ? m.unit : "")), itemId: m ? m.id : "", lane: m ? m.lane : "count" };
+      }).filter((r) => r.name);
+      if (!rows.length) { flash("Didn't catch any material in that."); setIvBusy(""); return; }
+      // READ IT BACK. A misheard "ten squares" for "two squares" must never reach the shelf
+      // count unseen — the rows land editable and only an explicit tap commits them.
+      setIvDraft({ heard: text, rows });
+      if (spoken) { try { await speakAL("Got " + rows.length + " item" + (rows.length === 1 ? "" : "s") + ": " + rows.map((r) => r.qty + " " + (r.unit || "") + " " + r.name).join(", ") + ". Check it and tap log in."); } catch (e) {} }
+    } catch (e) { flash("Couldn't read that — " + errMsg(e)); }
+    setIvBusy("");
+  };
+  const ivVoice = () => {
+    if (sessionRef.current) endVoiceSession();   // the one-shot recorder shares refs with the hands-free session
+    timerRecOnce((t) => ivParse(t, true));
+  };
+  const ivApplyDraft = async () => {
+    const d = ivDraft; if (!d) return;
+    const rows = (d.rows || []).filter((r) => String(r.name || "").trim() && num(r.qty) > 0);
+    if (!rows.length) { flash("Nothing with a quantity on it — put a number on a row or drop it."); return; }
+    setIvBusy("apply");
+    // Each row keeps a STABLE move id, and a newly created item's id is written back onto the row.
+    // So a half-failed apply can simply be tapped again: it reuses the items it already created
+    // instead of making doubles, and the server dedups any move that did land.
+    try {
+      const moves = [];
+      for (const r of rows) {
+        if (!r.itemId) {                            // heard for the first time: define it, then log it in
+          const lane = r.lane || "count";
+          const bk = ivBookMatch(r.name);
+          const res = await ivPost({ op: "inv-item", item: { name: String(r.name).trim(), lane, unit: r.unit || (bk ? bk.unit : ""), reorder: ivDefaultReorder(lane, r.unit), bookRef: bk ? bk.name : "", bookCost: bk ? bk.cost : 0 } });
+          const newId = res && res.item ? res.item.id : "";
+          if (!newId) throw new Error("couldn't add " + r.name);
+          r.itemId = newId;
+          setIvDraft((cur) => (cur ? { ...cur, rows: cur.rows.map((x) => (x.key === r.key ? { ...x, itemId: newId } : x)) } : cur));
+        }
+        if (!r.moveId) r.moveId = "wm" + coRid();
+        moves.push({ id: r.moveId, itemId: r.itemId, type: "logIn", qty: num(r.qty), method: "spoken", note: String(d.heard || "").slice(0, 120) });
+      }
+      if (moves.length) await ivPost({ op: "inv-move", moves });
+      setIvDraft(null); await ivLoad();
+      flash(moves.length + " item" + (moves.length === 1 ? "" : "s") + " logged in.");
+    } catch (e) { flash("Couldn't save — " + errMsg(e) + " Tap again to finish the rest."); }
+    setIvBusy("");
+  };
+  // Takes the draft EXPLICITLY. Reading it off state and firing through setTimeout(fn, 0) would
+  // run this render's closure — the pre-edit draft — so "Retire" would have saved active:true.
+  const ivSaveItem = async (draft) => {
+    const d = draft || ivItemDraft; if (!d || !String(d.name || "").trim()) { flash("Name it first."); return; }
+    setIvBusy("act");
+    try {
+      await ivPost({ op: "inv-item", item: { id: d.id || "", name: String(d.name).trim(), lane: d.lane || "count", unit: d.unit || "", aliases: String(d.aliasText || "").split(",").map((s) => s.trim()).filter(Boolean), reorder: num(d.reorder), tare: num(d.tare), each: num(d.each), perRoll: num(d.perRoll), bookRef: d.bookRef || "", bookCost: num(d.bookCost), active: d.active !== false } });
+      setIvItemDraft(null); await ivLoad(); flash("Saved.");
+    } catch (e) { flash("Couldn't save — " + errMsg(e)); }
+    setIvBusy("");
+  };
+  const ivMove = async (move, okMsg) => {
+    setIvBusy("act");
+    try {
+      const r = await ivPost({ op: "inv-move", moves: [Object.assign({ id: "wm" + coRid() }, move)] });
+      setIvAct(null); await ivLoad();
+      flash(typeof okMsg === "function" ? okMsg(r) : okMsg);
+    } catch (e) { flash("Couldn't save — " + errMsg(e)); }
+    setIvBusy("");
+  };
+  const ivActSave = async (override) => {
+    const a = override || ivAct; if (!a) return;
+    const it = a.item;
+    if (a.mode === "claim") {
+      const q = num(a.qty);
+      // A bare checkmark lets the count drift — "some left" is not a number.
+      if (!(q > 0)) { flash("How many? A checkmark isn't a count."); return; }
+      if (q > num(it.qty)) { if (!window.confirm("The shelf only shows " + it.qty + " " + (it.unit || "") + ". Claim " + q + " anyway? (the count will go negative — recount after)")) return; }
+      return ivMove({ itemId: it.id, type: "claimOut", qty: q, method: "manual", jobId: a.jobId || "", note: a.note || "" },
+        (r) => q + " " + (it.unit || "") + " " + it.name + " claimed" + (a.jobId ? (((r.attached || []).length) ? " — added to that job's material costs." : " — logged against the job, but there's no price on file so nothing was costed.") : "."));
+    }
+    if (a.mode === "recount") {
+      const q = num(a.qty);
+      if (!(q >= 0)) { flash("Enter what's actually there."); return; }
+      return ivMove({ itemId: it.id, type: "recountAdjust", qty: q, method: "manual", note: a.note || "physical recount" }, "Recounted — " + it.name + " set to " + q + " " + (it.unit || "") + ".");
+    }
+    if (a.mode === "scale") {
+      const gross = num(a.gross), tare = ivTareOf(a), each = num(it.each);
+      if (!(each > 0)) { flash("No each-weight yet — weigh a known count first (the button below)."); return; }
+      if (!(gross > tare)) { flash("Gross weight has to be more than the empty bucket (" + tare + ")."); return; }
+      const q = Math.round((gross - tare) / each);
+      return ivMove({ itemId: it.id, type: "recountAdjust", qty: q, method: "scale", note: "approx from scale — " + gross + " gross less " + tare + " tare at " + each + " each" }, "Approx " + q + " " + (it.unit || "") + " — weighed, not counted.");
+    }
+    if (a.mode === "learn") {
+      const gross = num(a.gross), n = num(a.known), tare = ivTareOf(a);
+      if (!(n > 0) || !(gross > tare)) { flash("Put a known count on the scale and enter the gross weight."); return; }
+      const each = Math.round(((gross - tare) / n) * 100000) / 100000;
+      setIvBusy("act");
+      try {
+        await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, each } });
+        setIvAct(null); await ivLoad(); flash("Learned: one weighs " + each + ". Weighing the bucket will count it from now on.");
+      } catch (e) { flash("Couldn't save — " + errMsg(e)); }
+      setIvBusy("");
+      return;
+    }
+  };
+  // The empty-bucket weight is a physical fact you establish AT the scale, so it's settable from
+  // the weigh panel — not buried in the item editor. Until it's saved, the typed value is still
+  // what the preview and the count use.
+  const ivTareOf = (a) => (a && a.tareEdit != null && String(a.tareEdit) !== "" ? num(a.tareEdit) : num(a && a.item ? a.item.tare : 0));
+  const ivSetTare = async (it, tare) => {
+    setIvBusy("act");
+    try {
+      await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, tare } });
+      await ivLoad();
+      setIvAct((a) => (a && a.item && a.item.id === it.id ? Object.assign({}, a, { item: Object.assign({}, a.item, { tare }), tareEdit: null }) : a));
+      flash("Empty bucket saved as " + tare + ".");
+    } catch (e) { flash("Couldn't save — " + errMsg(e)); }
+    setIvBusy("");
+  };
+  const ivRebuild = async () => {
+    setIvBusy("act");
+    try {
+      const r = await ivPost({ op: "inv-rebuild" });
+      await ivLoad();
+      const f = (r && r.fixed) || [];
+      flash(f.length ? ("Fixed " + f.length + ": " + f.map((x) => x.name + " " + x.was + " → " + x.now).join(", ")) : "Checked all " + ((r && r.checked) || 0) + " — every count matches its history.");
+    } catch (e) { flash("Couldn't rebuild — " + errMsg(e)); }
+    setIvBusy("");
+  };
+  const ivHistory = async (it) => {
+    setIvBusy("hist");
+    try { const d = await ivFetch("op=inv-log&item=" + encodeURIComponent(it.id)); setIvHist({ item: it, entries: ((d && d.entries) || []).slice().reverse() }); }
+    catch (e) { flash("Couldn't load the history — " + errMsg(e)); }
+    setIvBusy("");
+  };
   // JOB AUTOPSY — one Opus pass over the compiled dossier; result persists on the job.
   const [cjAutopsyBusy, setCjAutopsyBusy] = useState(null); // job id running
   const [cjCostsOpen, setCjCostsOpen] = useState(true);      // entries list collapse (auto-collapses on receipt-heavy jobs)
@@ -7142,6 +7334,16 @@ function App() {
               )}
             </section>
           )}
+          {/* WAREHOUSE — same shelf the crew sees. Opens as a sheet rather than a 6th nav tab. */}
+          {!cjOpen && (
+            <section className="card">
+              <div className="h2">📦 Warehouse</div>
+              <p className="hint">What's actually on the shelf, shared with the crew's phones. Talk material in, and it comes off the count as the guys claim it — so a low-stock flag means something.</p>
+              <button className="btn ghost full" style={{ marginTop: 8 }} onClick={() => { setIvOpen(true); ivLoad(); }}>
+                Open the warehouse {ivItems.length > 0 && <span className="hint">{ivItems.length} item{ivItems.length === 1 ? "" : "s"}{ivItems.filter((i) => i.low).length ? " · " + ivItems.filter((i) => i.low).length + " to reorder" : ""}</span>}
+              </button>
+            </section>
+          )}
           {cjOpen && (() => {
             const job = costJobs.find((j) => j.id === cjOpen);
             if (!job) return null;
@@ -8825,6 +9027,225 @@ function App() {
       )}
 
       {/* STALE PRICES "reprice run" print view — grouped supplier → trade; @media print isolates .stalesheet. */}
+      {/* ===== WAREHOUSE — the shared shelf. Direct child of .app (an overlay, not a 6th nav
+           tab: the contractor nav already carries 5 and a 6th cramps a phone). ===== */}
+      {ivOpen && (() => {
+        const q = ivQ.trim().toLowerCase();
+        const list = ivItems.filter((i) => !q || i.name.toLowerCase().indexOf(q) >= 0 || (i.aliases || []).some((a) => String(a).toLowerCase().indexOf(q) >= 0));
+        const low = ivItems.filter((i) => i.low);
+        const jobsForClaim = costJobs.filter((j) => j.crewPin);
+        const laneChip = (l) => (l === "weight" ? "⚖️" : l === "roll" ? "🧻" : "📦");
+        const drafting = !!(ivDraft || ivItemDraft || ivAct || ivHist);
+        return (
+          <div style={{ position: "fixed", inset: 0, zIndex: 82, background: "#f4f6f8", overflowY: "auto", overscrollBehavior: "contain", WebkitOverflowScrolling: "touch" }}>
+            <div style={{ maxWidth: 620, margin: "0 auto", padding: 14, paddingTop: "calc(14px + env(safe-area-inset-top))" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <button className="btn ghost" style={{ padding: "4px 10px" }} onClick={() => { setIvOpen(false); setIvDraft(null); setIvAct(null); setIvHist(null); setIvItemDraft(null); }}>← Back</button>
+                <b style={{ flex: 1, minWidth: 0, fontSize: 16 }}>📦 Warehouse</b>
+                <button className="btn ghost" style={{ padding: "4px 10px" }} disabled={ivBusy === "load"} onClick={ivLoad}>{ivBusy === "load" ? "…" : "↻"}</button>
+              </div>
+              {!ivPin() ? (
+                <div className="card" style={{ marginTop: 10 }}>
+                  <b>Link a job to the crew app first</b>
+                  <p className="hint" style={{ marginTop: 4 }}>The warehouse is shared with your crew's phones, and it unlocks with a job crew code. Open 👷 Crew &amp; codes on My Jobs and link any job — then this list works for everybody.</p>
+                </div>
+              ) : (
+                <>
+                  {/* LOG IN — talk while you walk the shelf */}
+                  <div className="card" style={{ marginTop: 10 }}>
+                    <div className="hint" style={{ fontWeight: 700 }}>Log material in</div>
+                    <button className={"btn full " + (timerRec ? "primary" : "ghost")} style={{ marginTop: 6, padding: 14, fontSize: 16 }} disabled={ivBusy === "parse"} onClick={ivVoice}>
+                      {timerRec ? "⏹ Stop — I'm listening…" : ivBusy === "parse" ? "Reading it back…" : "🎙 Talk it in"}
+                    </button>
+                    <p className="hint" style={{ marginTop: 5 }}>Walk the shelf and say it plainly — “two squares of Landmark Pro charcoal, half a pallet of iso, three rolls of ice and water.” Nothing moves until you check the numbers.</p>
+                    <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                      <button className="btn ghost grow1" style={{ padding: "8px 10px", fontSize: 13 }} onClick={() => { const t = window.prompt("Type what came in:"); if (t && t.trim()) ivParse(t.trim(), false); }}>⌨️ Type it in</button>
+                      <button className="btn ghost grow1" style={{ padding: "8px 10px", fontSize: 13 }} onClick={() => setIvItemDraft({ name: "", lane: "count", unit: "", aliasText: "", reorder: "", tare: "", each: "", perRoll: "", bookRef: "", bookCost: "" })}>＋ New item</button>
+                    </div>
+                  </div>
+                  {low.length > 0 && (
+                    <div style={{ marginTop: 8, padding: "8px 10px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 10, fontSize: 13, color: "#8A5A12" }}>
+                      ⚠️ <b>Reorder:</b> {low.map((i) => i.name + " (" + i.qty + " " + (i.unit || "") + ")").join(" · ")}
+                    </div>
+                  )}
+                  <input className="in" style={{ marginTop: 8 }} value={ivQ} onChange={(e) => setIvQ(e.target.value)} placeholder="🔍 search the shelf…" />
+                  <div className="seclabel" style={{ marginTop: 10 }}>On the shelf <span className="hint">{ivItems.length} item{ivItems.length === 1 ? "" : "s"}</span></div>
+                  {list.map((it) => (
+                    <div key={it.id} className="card" style={{ marginTop: 6, padding: 12, borderColor: it.low ? "#F2C98A" : undefined }}>
+                      <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                        <b style={{ flex: 1, minWidth: 0, fontSize: 14.5 }}>{laneChip(it.lane)} {it.name}</b>
+                        <b style={{ fontSize: 18, color: it.qty <= 0 ? "#b3261e" : it.low ? "#8A5A12" : "#14532d" }}>{it.qty}</b>
+                        <span className="hint">{it.unit}</span>
+                      </div>
+                      <div className="hint" style={{ marginTop: 1 }}>
+                        {it.low ? "⚠️ at or below your reorder point (" + it.reorder + ")" : it.reorder > 0 ? "reorder at " + it.reorder : "no reorder point set"}
+                        {it.lane === "roll" && it.perRoll > 0 ? " · " + it.perRoll + " SQ per roll" : ""}
+                        {it.lane === "weight" && !(it.each > 0) ? " · ⚖️ no each-weight yet" : ""}
+                      </div>
+                      <div style={{ display: "flex", gap: 5, marginTop: 7, flexWrap: "wrap" }}>
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "claim", item: it, qty: "", jobId: "", note: "" })}>Take some</button>
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "logIn", item: it, qty: "", note: "" })}>+ Add</button>
+                        {it.lane === "weight"
+                          ? <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "scale", item: it, gross: "", known: "" })}>⚖️ Weigh</button>
+                          : <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "recount", item: it, qty: "", note: "" })}>Recount</button>}
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} disabled={ivBusy === "hist"} onClick={() => ivHistory(it)}>History</button>
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvItemDraft({ id: it.id, name: it.name, lane: it.lane, unit: it.unit, aliasText: (it.aliases || []).join(", "), reorder: it.reorder, tare: it.tare, each: it.each, perRoll: it.perRoll, bookRef: it.bookRef || "", bookCost: it.bookCost || "", active: it.active })}>Edit</button>
+                      </div>
+                    </div>
+                  ))}
+                  {!list.length && <p className="hint">{ivItems.length ? "Nothing matches that." : "Nothing on the shelf yet — tap 🎙 Talk it in and walk the warehouse."}</p>}
+                  {/* WHERE IT WENT — the leak view */}
+                  <div className="seclabel" style={{ marginTop: 14 }}>Lately <span className="hint">every move, stamped</span></div>
+                  <div className="card">
+                    {ivFeed.slice(0, 40).map((e) => {
+                      const it = ivItems.find((x) => x.id === e.itemId);
+                      const jb = costJobs.find((j) => j.id === e.jobId);
+                      return (
+                        <div key={e.id} style={{ display: "flex", gap: 7, fontSize: 12.5, padding: "4px 0", borderBottom: "1px solid #f2f4f3" }}>
+                          <b style={{ minWidth: 66 }}>{e.who}</b>
+                          <span style={{ flex: 1 }}>
+                            {e.type === "claimOut" ? "took " : e.type === "logIn" ? "added " : "recounted to "}
+                            <b>{e.qty}</b> {(it && it.unit) || ""} {(it && it.name) || "—"}
+                            {jb ? <span className="hint"> → {jb.name}</span> : null}
+                            {e.method === "scale" ? <span className="hint"> · weighed (approx)</span> : null}
+                          </span>
+                          <span className="hint">{String(e.receivedAt || e.at).slice(5, 16).replace("T", " ")}</span>
+                        </div>
+                      );
+                    })}
+                    {!ivFeed.length && <p className="hint">No movement recorded yet.</p>}
+                  </div>
+                  <button className="btn ghost full" style={{ marginTop: 8, fontSize: 12.5, padding: "7px 10px" }} disabled={ivBusy === "act"} onClick={ivRebuild}>🧮 Count looks wrong? Rebuild every count from its history</button>
+                </>
+              )}
+              <div style={{ height: drafting ? "72vh" : 30 }}></div>
+            </div>
+
+            {/* ---- HEARD IT — editable readback. Nothing reaches the shelf until this is applied. ---- */}
+            {ivDraft && (
+              <div style={CO_DRAFT_BOX}>
+                <b>Here's what I heard</b>
+                <p className="hint" style={{ marginTop: 2 }}>“{ivDraft.heard}”</p>
+                {ivDraft.rows.map((r, i) => (
+                  <div key={r.key} style={{ display: "flex", gap: 5, alignItems: "center", marginTop: 6 }}>
+                    <input className="in" style={{ flex: 1, minWidth: 0 }} value={r.name} onChange={(e) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, name: e.target.value, itemId: "" } : x)) })} />
+                    <input className="in" style={{ width: 74 }} type="number" step="0.25" value={r.qty} onChange={(e) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, qty: e.target.value } : x)) })} />
+                    <input className="in" style={{ width: 66 }} value={r.unit} onChange={(e) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, unit: e.target.value } : x)) })} />
+                    <button className="btn ghost" style={{ padding: "0 8px" }} onClick={() => setIvDraft({ ...ivDraft, rows: ivDraft.rows.filter((x, k) => k !== i) })}>✕</button>
+                  </div>
+                ))}
+                {ivDraft.rows.some((r) => !r.itemId) && <p className="hint" style={{ marginTop: 6 }}>New to the shelf: {ivDraft.rows.filter((r) => !r.itemId).map((r) => r.name).join(", ")} — these get added as items, priced from your book where the name matches.</p>}
+                <div style={{ display: "flex", gap: 6, marginTop: 9 }}>
+                  <button className="btn primary grow1" disabled={ivBusy === "apply"} onClick={ivApplyDraft}>{ivBusy === "apply" ? "Saving…" : "✓ Log it in"}</button>
+                  <button className="btn ghost" onClick={() => setIvDraft(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {/* ---- ITEM DEFINITION ---- */}
+            {ivItemDraft && (
+              <div style={CO_DRAFT_BOX}>
+                <b>{ivItemDraft.id ? "Edit item" : "New item"}</b>
+                <label className="estf" style={{ marginTop: 4 }}><span>What is it?</span><input value={ivItemDraft.name} onChange={(e) => setIvItemDraft({ ...ivItemDraft, name: e.target.value })} placeholder="Landmark Pro charcoal" /></label>
+                <div className="hint" style={{ marginTop: 6, fontWeight: 700 }}>How do you count it?</div>
+                <div style={{ display: "flex", gap: 5, marginTop: 3, flexWrap: "wrap" }}>
+                  {IV_LANES.map(([k, lbl, why]) => (
+                    <button key={k} className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5, borderColor: ivItemDraft.lane === k ? "#14a04a" : undefined, fontWeight: ivItemDraft.lane === k ? 700 : 400 }} title={why} onClick={() => setIvItemDraft({ ...ivItemDraft, lane: k })}>{lbl}</button>
+                  ))}
+                </div>
+                <div className="hint" style={{ marginTop: 3 }}>{(IV_LANES.find((l) => l[0] === ivItemDraft.lane) || [])[2]}</div>
+                <div className="estfields">
+                  <label className="estf"><span>Unit</span><input value={ivItemDraft.unit} onChange={(e) => setIvItemDraft({ ...ivItemDraft, unit: e.target.value })} placeholder={ivItemDraft.lane === "roll" ? "roll" : "ea"} /></label>
+                  <label className="estf"><span>Reorder at</span><input type="number" value={ivItemDraft.reorder} onChange={(e) => setIvItemDraft({ ...ivItemDraft, reorder: e.target.value })} placeholder={String(ivDefaultReorder(ivItemDraft.lane, ivItemDraft.unit))} /></label>
+                  {ivItemDraft.lane === "weight" && <label className="estf"><span>Empty bucket (tare)</span><input type="number" step="0.01" value={ivItemDraft.tare} onChange={(e) => setIvItemDraft({ ...ivItemDraft, tare: e.target.value })} /></label>}
+                  {ivItemDraft.lane === "weight" && <label className="estf"><span>One weighs</span><input type="number" step="0.00001" value={ivItemDraft.each} onChange={(e) => setIvItemDraft({ ...ivItemDraft, each: e.target.value })} /></label>}
+                  {ivItemDraft.lane === "roll" && <label className="estf"><span>Coverage per roll</span><input type="number" step="0.1" value={ivItemDraft.perRoll} onChange={(e) => setIvItemDraft({ ...ivItemDraft, perRoll: e.target.value })} placeholder="2" /></label>}
+                </div>
+                <label className="estf"><span>Also called <span className="hint">comma separated — helps the mic match it</span></span><input value={ivItemDraft.aliasText} onChange={(e) => setIvItemDraft({ ...ivItemDraft, aliasText: e.target.value })} placeholder="I&W, ice and water" /></label>
+                <div className="estfields">
+                  <label className="estf"><span>Price book row</span><input value={ivItemDraft.bookRef} onChange={(e) => { const b = ivBookMatch(e.target.value); setIvItemDraft({ ...ivItemDraft, bookRef: e.target.value, bookCost: b ? b.cost : ivItemDraft.bookCost }); }} placeholder="match a book name" /></label>
+                  <label className="estf"><span>$ each <span className="hint">values a claim on a job</span></span><input type="number" step="0.01" value={ivItemDraft.bookCost} onChange={(e) => setIvItemDraft({ ...ivItemDraft, bookCost: e.target.value })} /></label>
+                </div>
+                {!ivItemDraft.id && ivBookMatch(ivItemDraft.name) && !ivItemDraft.bookRef && (
+                  <button className="btn ghost full" style={{ marginTop: 6, fontSize: 12.5, padding: "6px 10px" }} onClick={() => { const b = ivBookMatch(ivItemDraft.name); setIvItemDraft({ ...ivItemDraft, bookRef: b.name, bookCost: b.cost, unit: ivItemDraft.unit || b.unit }); }}>📗 Use your book price — {ivBookMatch(ivItemDraft.name).name} at {$0(ivBookMatch(ivItemDraft.name).cost)}</button>
+                )}
+                <div style={{ display: "flex", gap: 6, marginTop: 9 }}>
+                  <button className="btn primary grow1" disabled={ivBusy === "act"} onClick={ivSaveItem}>{ivBusy === "act" ? "Saving…" : "✓ Save"}</button>
+                  {ivItemDraft.id && <button className="btn ghost" onClick={() => { if (window.confirm("Take " + ivItemDraft.name + " off the shelf list? Its history is kept.")) ivSaveItem({ ...ivItemDraft, active: false }); }}>Retire</button>}
+                  <button className="btn ghost" onClick={() => setIvItemDraft(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {/* ---- CLAIM / ADD / RECOUNT / WEIGH ---- */}
+            {ivAct && (
+              <div style={CO_DRAFT_BOX}>
+                <b>{ivAct.mode === "claim" ? "Take " + ivAct.item.name : ivAct.mode === "logIn" ? "Add " + ivAct.item.name : ivAct.mode === "scale" ? "Weigh " + ivAct.item.name : "Recount " + ivAct.item.name}</b>
+                <div className="hint">on the shelf now: {ivAct.item.qty} {ivAct.item.unit}</div>
+                {ivAct.mode === "scale" ? (
+                  <>
+                    <div className="estfields" style={{ marginTop: 4 }}>
+                      <label className="estf"><span>Bucket on the scale</span><input type="number" step="0.01" value={ivAct.gross} onChange={(e) => setIvAct({ ...ivAct, gross: e.target.value })} placeholder="gross weight" /></label>
+                      {/* settable right here: you're standing at the scale with the bucket in your hand */}
+                      <label className="estf"><span>Empty bucket</span><input type="number" step="0.01" value={ivAct.tareEdit != null ? ivAct.tareEdit : ivAct.item.tare} onChange={(e) => setIvAct({ ...ivAct, tareEdit: e.target.value })} /></label>
+                    </div>
+                    <div className="hint" style={{ marginTop: 2 }}>Whatever your scale reads — pounds or kilos, just keep it the same for both.</div>
+                    {ivAct.tareEdit != null && num(ivAct.tareEdit) !== num(ivAct.item.tare) && (
+                      <button className="btn ghost full" style={{ marginTop: 5, padding: "6px 10px", fontSize: 12.5 }} disabled={ivBusy === "act"} onClick={() => ivSetTare(ivAct.item, num(ivAct.tareEdit))}>Save {num(ivAct.tareEdit)} as the empty-bucket weight</button>
+                    )}
+                    {num(ivAct.item.each) > 0 && num(ivAct.gross) > ivTareOf(ivAct) && <div style={{ fontWeight: 800, marginTop: 5 }}>≈ {Math.round((num(ivAct.gross) - ivTareOf(ivAct)) / num(ivAct.item.each))} {ivAct.item.unit} <span className="hint">approx — oil, dirt and mixed lengths nudge it</span></div>}
+                    {!(num(ivAct.item.each) > 0) && <div className="hint" style={{ marginTop: 5, color: "#8A5A12", fontWeight: 700 }}>No each-weight on file yet. Put a known count on the scale and teach it:</div>}
+                    <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "end" }}>
+                      <label className="estf" style={{ flex: 1 }}><span>That's how many?</span><input type="number" value={ivAct.known} onChange={(e) => setIvAct({ ...ivAct, known: e.target.value })} placeholder="100" /></label>
+                      <button className="btn ghost" disabled={ivBusy === "act"} onClick={() => ivActSave({ ...ivAct, mode: "learn" })}>Teach it</button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <label className="estf" style={{ marginTop: 4 }}><span>How many {ivAct.item.unit ? "(" + ivAct.item.unit + ")" : ""}</span><input type="number" step={ivAct.item.lane === "roll" ? "0.25" : "1"} value={ivAct.qty} onChange={(e) => setIvAct({ ...ivAct, qty: e.target.value })} placeholder={ivAct.mode === "recount" ? "what's actually there" : ivAct.item.lane === "roll" ? "1.5" : "3"} /></label>
+                    {ivAct.mode === "claim" && (
+                      <label className="estf"><span>For which job? <span className="hint">optional — attaches it to that job's costs</span></span>
+                        <select value={ivAct.jobId} onChange={(e) => setIvAct({ ...ivAct, jobId: e.target.value })}>
+                          <option value="">— no job —</option>
+                          {jobsForClaim.map((j) => <option key={j.id} value={j.id}>{j.name}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    <label className="estf"><span>Note <span className="hint">optional</span></span><input value={ivAct.note || ""} onChange={(e) => setIvAct({ ...ivAct, note: e.target.value })} /></label>
+                    {ivAct.mode === "claim" && ivAct.jobId && !(num(ivAct.item.bookCost) > 0) && <div className="hint" style={{ color: "#8A5A12", fontWeight: 700 }}>⚠️ No price on this item, so nothing will land in that job's costs — set “$ each” on the item to cost it.</div>}
+                  </>
+                )}
+                <div style={{ display: "flex", gap: 6, marginTop: 9 }}>
+                  <button className="btn primary grow1" disabled={ivBusy === "act"} onClick={ivActSave}>{ivBusy === "act" ? "Saving…" : ivAct.mode === "claim" ? "✓ Take it" : ivAct.mode === "logIn" ? "✓ Add it" : "✓ Set the count"}</button>
+                  <button className="btn ghost" onClick={() => setIvAct(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {/* ---- ONE ITEM'S WHOLE HISTORY ---- */}
+            {ivHist && (
+              <div style={CO_DRAFT_BOX}>
+                <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}>
+                  <b style={{ flex: 1 }}>{ivHist.item.name}</b>
+                  <button className="btn ghost" style={{ padding: "2px 10px" }} onClick={() => setIvHist(null)}>Close</button>
+                </div>
+                <div className="hint">every move since it was first logged — nothing is ever deleted</div>
+                {ivHist.entries.map((e) => {
+                  const jb = costJobs.find((j) => j.id === e.jobId);
+                  return (
+                    <div key={e.id} style={{ display: "flex", gap: 7, fontSize: 12.5, padding: "4px 0", borderBottom: "1px solid #f2f4f3" }}>
+                      <b style={{ minWidth: 66 }}>{e.who}</b>
+                      <span style={{ flex: 1 }}>{e.type === "claimOut" ? "took " : e.type === "logIn" ? "added " : "recounted to "}<b>{e.qty}</b>{jb ? <span className="hint"> → {jb.name}</span> : null}{e.note ? <span className="hint"> · {e.note}</span> : null}</span>
+                      <span className="hint">{String(e.receivedAt || e.at).slice(5, 16).replace("T", " ")}</span>
+                    </div>
+                  );
+                })}
+                {!ivHist.entries.length && <p className="hint">Nothing recorded yet.</p>}
+              </div>
+            )}
+          </div>
+        );
+      })()}
       {/* ===== CHANGE-ORDER MODULE — primary screen (spec 18). Direct child of .app so the
            print sheets below can isolate; every control is .no-print. ===== */}
       {coOpen && !coSheet && (() => {
