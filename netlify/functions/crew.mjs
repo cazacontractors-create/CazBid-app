@@ -77,6 +77,13 @@ const canLog = (job, emps, pin) => !!job && (job.pin === pin || (() => { const e
    shelf before driving out. Every move is stamped with who made it.
 --------------------------------------------------------------------------- */
 const INV_LANES = ["count", "weight", "roll"];
+// WEIGHT UNITS. The bucket is pounds and the fastener is grams — forcing one unit on both makes
+// you type a screw as 0.011 lb, and that rounding multiplies across the whole bucket. So each
+// weight carries its OWN unit and the server stores the canonical grams alongside it, which is
+// what every count is actually computed from.
+const INV_WU = { g: 1, kg: 1000, oz: 28.349523125, lb: 453.59237 };
+const wUnit = (u) => (Object.prototype.hasOwnProperty.call(INV_WU, String(u || "")) ? String(u) : "lb"); // absent => lb, which is what pre-unit items were entered in
+const toG = (v, u) => Math.round(N(v) * INV_WU[wUnit(u)] * 1e6) / 1e6;
 const INV_TYPES = ["logIn", "claimOut", "recountAdjust", "opening"];
 const anyCrewCred = (jobs, emps, pin) => !!pin && (!!empByPin(emps, pin) || jobs.some((j) => j.active !== false && j.pin === pin));
 // The balance is DERIVED from the ledger, never arithmetic on a stored number — so a write that
@@ -109,7 +116,7 @@ const rmw = async (store, key, mutate, landed) => {
 // crew app never asks, so material cost is not merely hidden on those screens — it never reaches
 // the phone, which is how "the crew app shows no dollar figures" stays true by construction.
 const pubItem = (x, withCost) => {
-  const o = { id: x.id, name: x.name, aliases: x.aliases || [], lane: x.lane, unit: x.unit || "", qty: N(x.qty), reorder: N(x.reorder), tare: N(x.tare), each: N(x.each), perRoll: N(x.perRoll), active: x.active !== false, low: N(x.reorder) > 0 && N(x.qty) <= N(x.reorder), updatedAt: x.updatedAt || "" };
+  const o = { id: x.id, name: x.name, aliases: x.aliases || [], lane: x.lane, unit: x.unit || "", qty: N(x.qty), reorder: N(x.reorder), tare: N(x.tare), each: N(x.each), tareUnit: wUnit(x.tareUnit), eachUnit: wUnit(x.eachUnit), tareG: toG(x.tare, x.tareUnit), eachG: toG(x.each, x.eachUnit), perRoll: N(x.perRoll), active: x.active !== false, low: N(x.reorder) > 0 && N(x.qty) <= N(x.reorder), updatedAt: x.updatedAt || "" };
   if (withCost) { o.bookRef = x.bookRef || ""; o.bookCost = N(x.bookCost); }
   return o;
 };
@@ -335,6 +342,8 @@ export default async (req) => {
           reorder: keep(it.reorder, p && p.reorder, N),
           tare: keep(it.tare, p && p.tare, N),
           each: keep(it.each, p && p.each, N),
+          tareUnit: it.tareUnit != null ? wUnit(it.tareUnit) : (p ? wUnit(p.tareUnit) : "lb"),
+          eachUnit: it.eachUnit != null ? wUnit(it.eachUnit) : (p ? wUnit(p.eachUnit) : "lb"),
           perRoll: keep(it.perRoll, p && p.perRoll, N),
           bookRef: it.bookRef != null ? S(it.bookRef, 120) : (p ? p.bookRef || "" : ""),
           bookCost: keep(it.bookCost, p && p.bookCost, N),
