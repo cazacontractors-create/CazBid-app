@@ -5273,6 +5273,7 @@ function App() {
      is derived server-side from an append-only ledger, so the number can only move by a move
      that is stamped with who made it. That is what makes a low-stock flag mean something and
      what makes "it's walking out the door" a question you can actually answer. */
+  const IV_COUNTED_BY = [["count", "📦 whole units"], ["weight", "⚖️ weight"], ["roll", "🧻 rolls"]];
   const IV_LANES = [["count", "Count", "boxes, sheets, buckets, pieces — whole units"], ["weight", "Weight", "loose fasteners — weigh the bucket"], ["roll", "Roll", "ice & water, felt — fractions of a roll"]];
   // Thresholds: a sensible default per lane, editable per item. 0 means never flag it.
   const ivDefaultReorder = (lane, unit) => (lane === "weight" ? 250 : lane === "roll" ? 2 : String(unit || "").toLowerCase() === "sq" ? 3 : 2);
@@ -5346,8 +5347,10 @@ function App() {
   };
   const ivApplyDraft = async () => {
     const d = ivDraft; if (!d) return;
-    const rows = (d.rows || []).filter((r) => String(r.name || "").trim() && num(r.qty) > 0);
-    if (!rows.length) { flash("Nothing with a quantity on it — put a number on a row or drop it."); return; }
+    // A row only needs a NAME. A weigh item is normally added with no count — it goes on the shelf
+    // and then gets weighed — so requiring a quantity would make weigh items impossible to add here.
+    const rows = (d.rows || []).filter((r) => String(r.name || "").trim());
+    if (!rows.length) { flash("Name the material first."); return; }
     setIvBusy("apply");
     // Each row keeps a STABLE move id, and a newly created item's id is written back onto the row.
     // So a half-failed apply can simply be tapped again: it reuses the items it already created
@@ -5364,12 +5367,14 @@ function App() {
           r.itemId = newId;
           setIvDraft((cur) => (cur ? { ...cur, rows: cur.rows.map((x) => (x.key === r.key ? { ...x, itemId: newId } : x)) } : cur));
         }
-        if (!r.moveId) r.moveId = "wm" + coRid();
-        moves.push({ id: r.moveId, itemId: r.itemId, type: "logIn", qty: num(r.qty), method: "spoken", note: String(d.heard || "").slice(0, 120) });
+        if (num(r.qty) > 0) {                       // no count yet is fine — that's what weighing is for
+          if (!r.moveId) r.moveId = "wm" + coRid();
+          moves.push({ id: r.moveId, itemId: r.itemId, type: "logIn", qty: num(r.qty), method: d.heard ? "spoken" : "manual", note: String(d.heard || "").slice(0, 120) });
+        }
       }
       if (moves.length) await ivPost({ op: "inv-move", moves });
       setIvDraft(null); await ivLoad();
-      flash(moves.length + " item" + (moves.length === 1 ? "" : "s") + " logged in.");
+      flash(moves.length ? (moves.length + " item" + (moves.length === 1 ? "" : "s") + " logged in.") : "Added to the shelf — tap ⚖️ to weigh in a count.");
     } catch (e) { flash("Couldn't save — " + errMsg(e) + " Tap again to finish the rest."); }
     setIvBusy("");
   };
@@ -9059,7 +9064,7 @@ function App() {
                     </button>
                     <p className="hint" style={{ marginTop: 5 }}>Walk the shelf and say it plainly — “two squares of Landmark Pro charcoal, half a pallet of iso, three rolls of ice and water.” Nothing moves until you check the numbers.</p>
                     <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                      <button className="btn ghost grow1" style={{ padding: "8px 10px", fontSize: 13 }} onClick={() => { const t = window.prompt("Type what came in:"); if (t && t.trim()) ivParse(t.trim(), false); }}>⌨️ Type it in</button>
+                      <button className="btn ghost grow1" style={{ padding: "8px 10px", fontSize: 13 }} onClick={() => setIvDraft({ heard: "", rows: [{ key: coRid(), name: "", qty: "", unit: "", itemId: "", lane: "count" }] })}>⌨️ Type it in</button>
                       <button className="btn ghost grow1" style={{ padding: "8px 10px", fontSize: 13 }} onClick={() => setIvItemDraft({ name: "", lane: "count", unit: "", aliasText: "", reorder: "", tare: "", each: "", perRoll: "", bookRef: "", bookCost: "" })}>＋ New item</button>
                     </div>
                   </div>
@@ -9124,16 +9129,35 @@ function App() {
             {/* ---- HEARD IT — editable readback. Nothing reaches the shelf until this is applied. ---- */}
             {ivDraft && (
               <div style={CO_DRAFT_BOX}>
-                <b>Here's what I heard</b>
-                <p className="hint" style={{ marginTop: 2 }}>“{ivDraft.heard}”</p>
-                {ivDraft.rows.map((r, i) => (
-                  <div key={r.key} style={{ display: "flex", gap: 5, alignItems: "center", marginTop: 6 }}>
-                    <input className="in" style={{ flex: 1, minWidth: 0 }} value={r.name} onChange={(e) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, name: e.target.value, itemId: "" } : x)) })} />
-                    <input className="in" style={{ width: 74 }} type="number" step="0.25" value={r.qty} onChange={(e) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, qty: e.target.value } : x)) })} />
-                    <input className="in" style={{ width: 66 }} value={r.unit} onChange={(e) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, unit: e.target.value } : x)) })} />
-                    <button className="btn ghost" style={{ padding: "0 8px" }} onClick={() => setIvDraft({ ...ivDraft, rows: ivDraft.rows.filter((x, k) => k !== i) })}>✕</button>
-                  </div>
-                ))}
+                <b>{ivDraft.heard ? "Here's what I heard" : "Add material"}</b>
+                {ivDraft.heard
+                  ? <p className="hint" style={{ marginTop: 2 }}>“{ivDraft.heard}”</p>
+                  : <p className="hint" style={{ marginTop: 2 }}>Name it, put a count on it, and say how it gets counted.</p>}
+                {ivDraft.rows.map((r, i) => {
+                  const setRow = (patch) => setIvDraft({ ...ivDraft, rows: ivDraft.rows.map((x, k) => (k === i ? { ...x, ...patch } : x)) });
+                  return (
+                    <div key={r.key} style={{ marginTop: 7, paddingTop: i ? 7 : 0, borderTop: i ? "1px solid #f2f4f3" : "none" }}>
+                      <div style={{ display: "flex", gap: 5, alignItems: "center" }}>
+                        <input className="in" style={{ flex: 1, minWidth: 0 }} value={r.name} onChange={(e) => setRow({ name: e.target.value, itemId: "" })} placeholder="what is it?" />
+                        <input className="in" style={{ width: 74 }} type="number" step="0.25" value={r.qty} onChange={(e) => setRow({ qty: e.target.value })} placeholder="qty" />
+                        <input className="in" style={{ width: 66 }} value={r.unit} onChange={(e) => setRow({ unit: e.target.value })} placeholder="unit" />
+                        <button className="btn ghost" style={{ padding: "0 8px" }} onClick={() => setIvDraft({ ...ivDraft, rows: ivDraft.rows.filter((x, k) => k !== i) })}>✕</button>
+                      </div>
+                      {/* NEW material decides here how it gets counted — otherwise everything talked
+                          in became a whole-units item and ⚖️ never appeared for loose fasteners. */}
+                      {!r.itemId && (
+                        <div style={{ display: "flex", gap: 5, marginTop: 4, flexWrap: "wrap", alignItems: "center" }}>
+                          <span className="hint">counted by</span>
+                          {IV_COUNTED_BY.map(([k, lbl]) => (
+                            <button key={k} className="btn ghost" style={{ padding: "3px 9px", fontSize: 11.5, borderColor: (r.lane || "count") === k ? "#14a04a" : undefined, fontWeight: (r.lane || "count") === k ? 700 : 400 }} onClick={() => setRow({ lane: k, unit: r.unit || (k === "roll" ? "roll" : "ea") })}>{lbl}</button>
+                          ))}
+                          {r.lane === "weight" && <span className="hint">leave the qty blank and weigh it in</span>}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <button className="btn ghost" style={{ padding: "4px 10px", fontSize: 12, marginTop: 7 }} onClick={() => setIvDraft({ ...ivDraft, rows: ivDraft.rows.concat([{ key: coRid(), name: "", qty: "", unit: "", itemId: "", lane: "count" }]) })}>＋ another line</button>
                 {ivDraft.rows.some((r) => !r.itemId) && <p className="hint" style={{ marginTop: 6 }}>New to the shelf: {ivDraft.rows.filter((r) => !r.itemId).map((r) => r.name).join(", ")} — these get added as items, priced from your book where the name matches.</p>}
                 <div style={{ display: "flex", gap: 6, marginTop: 9 }}>
                   <button className="btn primary grow1" disabled={ivBusy === "apply"} onClick={ivApplyDraft}>{ivBusy === "apply" ? "Saving…" : "✓ Log it in"}</button>
