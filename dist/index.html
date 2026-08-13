@@ -11822,6 +11822,7 @@ function App() {
      is derived server-side from an append-only ledger, so the number can only move by a move
      that is stamped with who made it. That is what makes a low-stock flag mean something and
      what makes "it's walking out the door" a question you can actually answer. */
+  const IV_COUNTED_BY = [["count", "📦 whole units"], ["weight", "⚖️ weight"], ["roll", "🧻 rolls"]];
   const IV_LANES = [["count", "Count", "boxes, sheets, buckets, pieces — whole units"], ["weight", "Weight", "loose fasteners — weigh the bucket"], ["roll", "Roll", "ice & water, felt — fractions of a roll"]];
   // Thresholds: a sensible default per lane, editable per item. 0 means never flag it.
   const ivDefaultReorder = (lane, unit) => lane === "weight" ? 250 : lane === "roll" ? 2 : String(unit || "").toLowerCase() === "sq" ? 3 : 2;
@@ -11936,9 +11937,11 @@ function App() {
   const ivApplyDraft = async () => {
     const d = ivDraft;
     if (!d) return;
-    const rows = (d.rows || []).filter(r => String(r.name || "").trim() && num(r.qty) > 0);
+    // A row only needs a NAME. A weigh item is normally added with no count — it goes on the shelf
+    // and then gets weighed — so requiring a quantity would make weigh items impossible to add here.
+    const rows = (d.rows || []).filter(r => String(r.name || "").trim());
     if (!rows.length) {
-      flash("Nothing with a quantity on it — put a number on a row or drop it.");
+      flash("Name the material first.");
       return;
     }
     setIvBusy("apply");
@@ -11974,15 +11977,18 @@ function App() {
             } : x)
           } : cur);
         }
-        if (!r.moveId) r.moveId = "wm" + coRid();
-        moves.push({
-          id: r.moveId,
-          itemId: r.itemId,
-          type: "logIn",
-          qty: num(r.qty),
-          method: "spoken",
-          note: String(d.heard || "").slice(0, 120)
-        });
+        if (num(r.qty) > 0) {
+          // no count yet is fine — that's what weighing is for
+          if (!r.moveId) r.moveId = "wm" + coRid();
+          moves.push({
+            id: r.moveId,
+            itemId: r.itemId,
+            type: "logIn",
+            qty: num(r.qty),
+            method: d.heard ? "spoken" : "manual",
+            note: String(d.heard || "").slice(0, 120)
+          });
+        }
       }
       if (moves.length) await ivPost({
         op: "inv-move",
@@ -11990,7 +11996,7 @@ function App() {
       });
       setIvDraft(null);
       await ivLoad();
-      flash(moves.length + " item" + (moves.length === 1 ? "" : "s") + " logged in.");
+      flash(moves.length ? moves.length + " item" + (moves.length === 1 ? "" : "s") + " logged in." : "Added to the shelf — tap ⚖️ to weigh in a count.");
     } catch (e) {
       flash("Couldn't save — " + errMsg(e) + " Tap again to finish the rest.");
     }
@@ -20958,10 +20964,17 @@ function App() {
         padding: "8px 10px",
         fontSize: 13
       },
-      onClick: () => {
-        const t = window.prompt("Type what came in:");
-        if (t && t.trim()) ivParse(t.trim(), false);
-      }
+      onClick: () => setIvDraft({
+        heard: "",
+        rows: [{
+          key: coRid(),
+          name: "",
+          qty: "",
+          unit: "",
+          itemId: "",
+          lane: "count"
+        }]
+      })
     }, "⌨️ Type it in"), /*#__PURE__*/React.createElement("button", {
       className: "btn ghost grow1",
       style: {
@@ -21176,72 +21189,125 @@ function App() {
       }
     })), ivDraft && /*#__PURE__*/React.createElement("div", {
       style: CO_DRAFT_BOX
-    }, /*#__PURE__*/React.createElement("b", null, "Here's what I heard"), /*#__PURE__*/React.createElement("p", {
+    }, /*#__PURE__*/React.createElement("b", null, ivDraft.heard ? "Here's what I heard" : "Add material"), ivDraft.heard ? /*#__PURE__*/React.createElement("p", {
       className: "hint",
       style: {
         marginTop: 2
       }
-    }, "“", ivDraft.heard, "”"), ivDraft.rows.map((r, i) => /*#__PURE__*/React.createElement("div", {
-      key: r.key,
+    }, "“", ivDraft.heard, "”") : /*#__PURE__*/React.createElement("p", {
+      className: "hint",
       style: {
-        display: "flex",
-        gap: 5,
-        alignItems: "center",
-        marginTop: 6
+        marginTop: 2
       }
-    }, /*#__PURE__*/React.createElement("input", {
-      className: "in",
-      style: {
-        flex: 1,
-        minWidth: 0
-      },
-      value: r.name,
-      onChange: e => setIvDraft({
+    }, "Name it, put a count on it, and say how it gets counted."), ivDraft.rows.map((r, i) => {
+      const setRow = patch => setIvDraft({
         ...ivDraft,
         rows: ivDraft.rows.map((x, k) => k === i ? {
           ...x,
+          ...patch
+        } : x)
+      });
+      return /*#__PURE__*/React.createElement("div", {
+        key: r.key,
+        style: {
+          marginTop: 7,
+          paddingTop: i ? 7 : 0,
+          borderTop: i ? "1px solid #f2f4f3" : "none"
+        }
+      }, /*#__PURE__*/React.createElement("div", {
+        style: {
+          display: "flex",
+          gap: 5,
+          alignItems: "center"
+        }
+      }, /*#__PURE__*/React.createElement("input", {
+        className: "in",
+        style: {
+          flex: 1,
+          minWidth: 0
+        },
+        value: r.name,
+        onChange: e => setRow({
           name: e.target.value,
           itemId: ""
-        } : x)
-      })
-    }), /*#__PURE__*/React.createElement("input", {
-      className: "in",
-      style: {
-        width: 74
-      },
-      type: "number",
-      step: "0.25",
-      value: r.qty,
-      onChange: e => setIvDraft({
-        ...ivDraft,
-        rows: ivDraft.rows.map((x, k) => k === i ? {
-          ...x,
+        }),
+        placeholder: "what is it?"
+      }), /*#__PURE__*/React.createElement("input", {
+        className: "in",
+        style: {
+          width: 74
+        },
+        type: "number",
+        step: "0.25",
+        value: r.qty,
+        onChange: e => setRow({
           qty: e.target.value
-        } : x)
-      })
-    }), /*#__PURE__*/React.createElement("input", {
-      className: "in",
-      style: {
-        width: 66
-      },
-      value: r.unit,
-      onChange: e => setIvDraft({
-        ...ivDraft,
-        rows: ivDraft.rows.map((x, k) => k === i ? {
-          ...x,
+        }),
+        placeholder: "qty"
+      }), /*#__PURE__*/React.createElement("input", {
+        className: "in",
+        style: {
+          width: 66
+        },
+        value: r.unit,
+        onChange: e => setRow({
           unit: e.target.value
-        } : x)
-      })
+        }),
+        placeholder: "unit"
+      }), /*#__PURE__*/React.createElement("button", {
+        className: "btn ghost",
+        style: {
+          padding: "0 8px"
+        },
+        onClick: () => setIvDraft({
+          ...ivDraft,
+          rows: ivDraft.rows.filter((x, k) => k !== i)
+        })
+      }, "✕")), !r.itemId && /*#__PURE__*/React.createElement("div", {
+        style: {
+          display: "flex",
+          gap: 5,
+          marginTop: 4,
+          flexWrap: "wrap",
+          alignItems: "center"
+        }
+      }, /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, "counted by"), IV_COUNTED_BY.map(([k, lbl]) => /*#__PURE__*/React.createElement("button", {
+        key: k,
+        className: "btn ghost",
+        style: {
+          padding: "3px 9px",
+          fontSize: 11.5,
+          borderColor: (r.lane || "count") === k ? "#14a04a" : undefined,
+          fontWeight: (r.lane || "count") === k ? 700 : 400
+        },
+        onClick: () => setRow({
+          lane: k,
+          unit: r.unit || (k === "roll" ? "roll" : "ea")
+        })
+      }, lbl)), r.lane === "weight" && /*#__PURE__*/React.createElement("span", {
+        className: "hint"
+      }, "leave the qty blank and weigh it in")));
     }), /*#__PURE__*/React.createElement("button", {
       className: "btn ghost",
       style: {
-        padding: "0 8px"
+        padding: "4px 10px",
+        fontSize: 12,
+        marginTop: 7
       },
       onClick: () => setIvDraft({
         ...ivDraft,
-        rows: ivDraft.rows.filter((x, k) => k !== i)
+        rows: ivDraft.rows.concat([{
+          key: coRid(),
+          name: "",
+          qty: "",
+          unit: "",
+          itemId: "",
+          lane: "count"
+        }])
       })
-    }, "✕"))), ivDraft.rows.some(r => !r.itemId) && /*#__PURE__*/React.createElement("p", {
+    }, "＋ another line"), ivDraft.rows.some(r => !r.itemId) && /*#__PURE__*/React.createElement("p", {
       className: "hint",
       style: {
         marginTop: 6
