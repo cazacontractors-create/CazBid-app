@@ -5418,7 +5418,11 @@ function App() {
       if (!(ivEachG(a) > 0)) { flash("No each-weight yet — set it, or weigh a known count and tap Teach it."); return; }
       if (!(ivGrossG(a) > ivTareG(a))) { flash("The gross has to be more than the empty bucket (" + ivTareOf(a) + " " + ivTareUOf(a) + ")."); return; }
       const q = ivCountFrom(a);
-      const note = "approx from scale — " + num(a.gross) + " " + ivWU(a.grossUnit) + " gross less " + ivTareOf(a) + " " + ivTareUOf(a) + " tare at " + num(it.each) + " " + ivWU(it.eachUnit) + " each";
+      // whatever produced this count goes on file (and settles the lane), so the next weigh starts
+      // from the same numbers instead of asking again
+      if (ivEachG(a) !== ivToG(it.each, it.eachUnit) || it.lane !== "weight") await ivSetEach(it, ivEachOf(a), ivEachUOf(a));
+      if (ivTareG(a) !== ivToG(it.tare, it.tareUnit)) await ivSetTare(it, ivTareOf(a), ivTareUOf(a));
+      const note = "approx from scale — " + num(a.gross) + " " + ivWU(a.grossUnit) + " gross less " + ivTareOf(a) + " " + ivTareUOf(a) + " tare at " + ivEachOf(a) + " " + ivEachUOf(a) + " each";
       return ivMove({ itemId: it.id, type: "recountAdjust", qty: q, method: "scale", note }, "Approx " + q + " " + (it.unit || "") + " — weighed, not counted.");
     }
     if (a.mode === "learn") {
@@ -5431,7 +5435,7 @@ function App() {
       const each = Math.round((eachG / IV_WU[eachUnit]) * 1e5) / 1e5;
       setIvBusy("act");
       try {
-        await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, each, eachUnit } });
+        await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: "weight", unit: it.unit, each, eachUnit } });
         setIvAct(null); await ivLoad(); flash("Learned: one weighs " + each + " " + eachUnit + ". Weighing the bucket counts it from now on.");
       } catch (e) { flash("Couldn't save — " + errMsg(e)); }
       setIvBusy("");
@@ -5451,14 +5455,29 @@ function App() {
   const ivTareOf = (a) => (a && a.tareEdit != null && String(a.tareEdit) !== "" ? num(a.tareEdit) : num(a && a.item ? a.item.tare : 0));
   const ivTareUOf = (a) => ivWU(a && a.tareUnitEdit != null ? a.tareUnitEdit : (a && a.item ? a.item.tareUnit : "lb"));
   const ivTareG = (a) => ivToG(ivTareOf(a), ivTareUOf(a));
-  const ivEachG = (a) => ivToG(a && a.item ? a.item.each : 0, a && a.item ? a.item.eachUnit : "lb");
+  const ivEachOf = (a) => (a && a.eachEdit != null && String(a.eachEdit) !== "" ? num(a.eachEdit) : num(a && a.item ? a.item.each : 0));
+  const ivEachUOf = (a) => ivWU(a && a.eachUnitEdit != null ? a.eachUnitEdit : (a && a.item ? a.item.eachUnit : "lb"));
+  const ivEachG = (a) => ivToG(ivEachOf(a), ivEachUOf(a));
   const ivGrossG = (a) => ivToG(a && a.gross, ivWU(a && a.grossUnit));
   // the count, from grams, so mixed units can't go wrong
   const ivCountFrom = (a) => { const e = ivEachG(a); return e > 0 ? Math.round((ivGrossG(a) - ivTareG(a)) / e) : 0; };
+  // Saving a weight also settles the lane: if you're weighing it, it's a weigh item. That's the
+  // fix for the dead end where a whole-units item could never reach this screen.
+  const ivSetEach = async (it, each, eachUnit) => {
+    if (!(each > 0)) { flash("That has to be more than zero."); return; }
+    setIvBusy("act");
+    try {
+      await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: "weight", unit: it.unit, each, eachUnit: ivWU(eachUnit) } });
+      await ivLoad();
+      setIvAct((a) => (a && a.item && a.item.id === it.id ? Object.assign({}, a, { item: Object.assign({}, a.item, { each, eachUnit: ivWU(eachUnit), lane: "weight" }), eachEdit: null, eachUnitEdit: null }) : a));
+      flash("Saved — one weighs " + each + " " + ivWU(eachUnit) + ".");
+    } catch (e) { flash("Couldn't save — " + errMsg(e)); }
+    setIvBusy("");
+  };
   const ivSetTare = async (it, tare, tareUnit) => {
     setIvBusy("act");
     try {
-      await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, tare, tareUnit: ivWU(tareUnit) } });
+      await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: "weight", unit: it.unit, tare, tareUnit: ivWU(tareUnit) } });
       await ivLoad();
       setIvAct((a) => (a && a.item && a.item.id === it.id ? Object.assign({}, a, { item: Object.assign({}, a.item, { tare, tareUnit: ivWU(tareUnit) }), tareEdit: null, tareUnitEdit: null }) : a));
       flash("Empty bucket saved as " + tare + " " + ivWU(tareUnit) + ".");
@@ -9107,11 +9126,13 @@ function App() {
                       <div style={{ display: "flex", gap: 5, marginTop: 7, flexWrap: "wrap" }}>
                         <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "claim", item: it, qty: "", jobId: "", note: "" })}>Take some</button>
                         <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "logIn", item: it, qty: "", note: "" })}>+ Add</button>
-                        {it.lane === "weight"
-                          ? <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "scale", item: it, gross: "", known: "" })}>⚖️ Weigh</button>
-                          : <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "recount", item: it, qty: "", note: "" })}>Recount</button>}
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "recount", item: it, qty: "", note: "" })}>Recount</button>
+                        {/* ⚖️ shows on EVERY item. Hiding it on non-weight items made the whole
+                            weigh screen unreachable for anything set up as whole units — you had
+                            to know to go into Edit and change the lane first. Now it offers. */}
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvAct({ mode: "scale", item: it, gross: "", known: "" })}>⚖️ Weigh</button>
                         <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} disabled={ivBusy === "hist"} onClick={() => ivHistory(it)}>History</button>
-                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvItemDraft({ id: it.id, name: it.name, lane: it.lane, unit: it.unit, aliasText: (it.aliases || []).join(", "), reorder: it.reorder, tare: it.tare, each: it.each, perRoll: it.perRoll, bookRef: it.bookRef || "", bookCost: it.bookCost || "", active: it.active })}>Edit</button>
+                        <button className="btn ghost" style={{ padding: "5px 11px", fontSize: 12.5 }} onClick={() => setIvItemDraft({ id: it.id, name: it.name, lane: it.lane, unit: it.unit, aliasText: (it.aliases || []).join(", "), reorder: it.reorder, tare: it.tare, each: it.each, tareUnit: it.tareUnit, eachUnit: it.eachUnit, perRoll: it.perRoll, bookRef: it.bookRef || "", bookCost: it.bookCost || "", active: it.active })}>Edit</button>
                       </div>
                     </div>
                   ))}
@@ -9256,7 +9277,22 @@ function App() {
                     {((ivAct.tareEdit != null && num(ivAct.tareEdit) !== num(ivAct.item.tare)) || (ivAct.tareUnitEdit != null && ivAct.tareUnitEdit !== ivWU(ivAct.item.tareUnit))) && (
                       <button className="btn ghost full" style={{ marginTop: 5, padding: "6px 10px", fontSize: 12.5 }} disabled={ivBusy === "act"} onClick={() => ivSetTare(ivAct.item, ivTareOf(ivAct), ivTareUOf(ivAct))}>Save {ivTareOf(ivAct)} {ivTareUOf(ivAct)} as the empty bucket</button>
                     )}
-                    <div className="hint" style={{ marginTop: 5 }}>{num(ivAct.item.each) > 0 ? "one weighs " + num(ivAct.item.each) + " " + ivWU(ivAct.item.eachUnit) + " — change it in Edit item" : "no each-weight on file yet"}</div>
+                    {/* the third weight lives here too, not only in Edit item — all three are things
+                        you read off the scale in one go */}
+                    <div style={{ display: "flex", gap: 6, alignItems: "end", marginTop: 5 }}>
+                      <label className="estf" style={{ flex: 1, margin: 0 }}><span>One weighs</span><input type="number" step="0.001" value={ivAct.eachEdit != null ? ivAct.eachEdit : ivAct.item.each} onChange={(e) => setIvAct({ ...ivAct, eachEdit: e.target.value })} placeholder="5.2" /></label>
+                      <select className="in" style={{ width: 78 }} value={ivEachUOf(ivAct)} onChange={(e) => setIvAct({ ...ivAct, eachUnitEdit: e.target.value })}>
+                        {IV_WU_KEYS.map((u) => <option key={u} value={u}>{u}</option>)}
+                      </select>
+                    </div>
+                    {((ivAct.eachEdit != null && num(ivAct.eachEdit) > 0 && num(ivAct.eachEdit) !== num(ivAct.item.each)) || (ivAct.eachUnitEdit != null && ivAct.eachUnitEdit !== ivWU(ivAct.item.eachUnit))) && (
+                      <button className="btn ghost full" style={{ marginTop: 5, padding: "6px 10px", fontSize: 12.5 }} disabled={ivBusy === "act"} onClick={() => ivSetEach(ivAct.item, ivEachOf(ivAct), ivEachUOf(ivAct))}>Save {ivEachOf(ivAct)} {ivEachUOf(ivAct)} as the each-weight</button>
+                    )}
+                    {ivAct.item.lane !== "weight" && (
+                      <div style={{ marginTop: 6, padding: "7px 10px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 10, fontSize: 12.5, color: "#8A5A12" }}>
+                        {ivAct.item.name} is set up as {ivAct.item.lane === "roll" ? "rolls" : "whole units"}. Weighing it will switch it to a weigh item.
+                      </div>
+                    )}
                     {ivEachG(ivAct) > 0 && ivGrossG(ivAct) > ivTareG(ivAct) && <div style={{ fontWeight: 800, marginTop: 5 }}>≈ {ivCountFrom(ivAct)} {ivAct.item.unit} <span className="hint">approx — oil, dirt and mixed lengths nudge it</span></div>}
                     <div style={{ marginTop: 6, padding: "8px 10px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 10 }}>
                       <div style={{ fontSize: 12.5, color: "#8A5A12" }}><b>Don't know what one weighs?</b> It's lighter than most shop scales can read on its own — put a known count in the bucket and let it work it out.</div>
