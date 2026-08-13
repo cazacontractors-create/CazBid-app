@@ -5384,7 +5384,7 @@ function App() {
     const d = draft || ivItemDraft; if (!d || !String(d.name || "").trim()) { flash("Name it first."); return; }
     setIvBusy("act");
     try {
-      await ivPost({ op: "inv-item", item: { id: d.id || "", name: String(d.name).trim(), lane: d.lane || "count", unit: d.unit || "", aliases: String(d.aliasText || "").split(",").map((s) => s.trim()).filter(Boolean), reorder: num(d.reorder), tare: num(d.tare), each: num(d.each), perRoll: num(d.perRoll), bookRef: d.bookRef || "", bookCost: num(d.bookCost), active: d.active !== false } });
+      await ivPost({ op: "inv-item", item: { id: d.id || "", name: String(d.name).trim(), lane: d.lane || "count", unit: d.unit || "", aliases: String(d.aliasText || "").split(",").map((s) => s.trim()).filter(Boolean), reorder: num(d.reorder), tare: num(d.tare), each: num(d.each), tareUnit: ivWU(d.tareUnit || "lb"), eachUnit: ivWU(d.eachUnit || "g"), perRoll: num(d.perRoll), bookRef: d.bookRef || "", bookCost: num(d.bookCost), active: d.active !== false } });
       setIvItemDraft(null); await ivLoad(); flash("Saved.");
     } catch (e) { flash("Couldn't save — " + errMsg(e)); }
     setIvBusy("");
@@ -5415,20 +5415,24 @@ function App() {
       return ivMove({ itemId: it.id, type: "recountAdjust", qty: q, method: "manual", note: a.note || "physical recount" }, "Recounted — " + it.name + " set to " + q + " " + (it.unit || "") + ".");
     }
     if (a.mode === "scale") {
-      const gross = num(a.gross), tare = ivTareOf(a), each = num(it.each);
-      if (!(each > 0)) { flash("No each-weight yet — weigh a known count first (the button below)."); return; }
-      if (!(gross > tare)) { flash("Gross weight has to be more than the empty bucket (" + tare + ")."); return; }
-      const q = Math.round((gross - tare) / each);
-      return ivMove({ itemId: it.id, type: "recountAdjust", qty: q, method: "scale", note: "approx from scale — " + gross + " gross less " + tare + " tare at " + each + " each" }, "Approx " + q + " " + (it.unit || "") + " — weighed, not counted.");
+      if (!(ivEachG(a) > 0)) { flash("No each-weight yet — set it, or weigh a known count and tap Teach it."); return; }
+      if (!(ivGrossG(a) > ivTareG(a))) { flash("The gross has to be more than the empty bucket (" + ivTareOf(a) + " " + ivTareUOf(a) + ")."); return; }
+      const q = ivCountFrom(a);
+      const note = "approx from scale — " + num(a.gross) + " " + ivWU(a.grossUnit) + " gross less " + ivTareOf(a) + " " + ivTareUOf(a) + " tare at " + num(it.each) + " " + ivWU(it.eachUnit) + " each";
+      return ivMove({ itemId: it.id, type: "recountAdjust", qty: q, method: "scale", note }, "Approx " + q + " " + (it.unit || "") + " — weighed, not counted.");
     }
     if (a.mode === "learn") {
-      const gross = num(a.gross), n = num(a.known), tare = ivTareOf(a);
-      if (!(n > 0) || !(gross > tare)) { flash("Put a known count on the scale and enter the gross weight."); return; }
-      const each = Math.round(((gross - tare) / n) * 100000) / 100000;
+      const n = num(a.known), netG = ivGrossG(a) - ivTareG(a);
+      if (!(n > 0) || !(netG > 0)) { flash("Put a known count on the scale and enter the gross weight."); return; }
+      // learn in GRAMS, then present it in the unit that suits the size — a fastener in pounds is
+      // an unreadable 0.011, and that rounding multiplies across the bucket
+      const eachG = netG / n;
+      const eachUnit = eachG < 28 ? "g" : eachG < 454 ? "oz" : "lb";
+      const each = Math.round((eachG / IV_WU[eachUnit]) * 1e5) / 1e5;
       setIvBusy("act");
       try {
-        await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, each } });
-        setIvAct(null); await ivLoad(); flash("Learned: one weighs " + each + ". Weighing the bucket will count it from now on.");
+        await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, each, eachUnit } });
+        setIvAct(null); await ivLoad(); flash("Learned: one weighs " + each + " " + eachUnit + ". Weighing the bucket counts it from now on.");
       } catch (e) { flash("Couldn't save — " + errMsg(e)); }
       setIvBusy("");
       return;
@@ -5437,14 +5441,27 @@ function App() {
   // The empty-bucket weight is a physical fact you establish AT the scale, so it's settable from
   // the weigh panel — not buried in the item editor. Until it's saved, the typed value is still
   // what the preview and the count use.
+  // WEIGHT UNITS — each weight carries its own. The bucket is pounds and the fastener is grams;
+  // forcing one unit on both means typing a screw as 0.011 lb, and that rounding multiplies across
+  // the bucket. Everything is converted to GRAMS before any arithmetic. Table must match crew.mjs.
+  const IV_WU = { g: 1, kg: 1000, oz: 28.349523125, lb: 453.59237 };
+  const IV_WU_KEYS = ["g", "oz", "lb", "kg"];
+  const ivWU = (u) => (IV_WU[u] ? u : "lb");   // absent => lb, what pre-unit items were entered in
+  const ivToG = (v, u) => num(v) * IV_WU[ivWU(u)];
   const ivTareOf = (a) => (a && a.tareEdit != null && String(a.tareEdit) !== "" ? num(a.tareEdit) : num(a && a.item ? a.item.tare : 0));
-  const ivSetTare = async (it, tare) => {
+  const ivTareUOf = (a) => ivWU(a && a.tareUnitEdit != null ? a.tareUnitEdit : (a && a.item ? a.item.tareUnit : "lb"));
+  const ivTareG = (a) => ivToG(ivTareOf(a), ivTareUOf(a));
+  const ivEachG = (a) => ivToG(a && a.item ? a.item.each : 0, a && a.item ? a.item.eachUnit : "lb");
+  const ivGrossG = (a) => ivToG(a && a.gross, ivWU(a && a.grossUnit));
+  // the count, from grams, so mixed units can't go wrong
+  const ivCountFrom = (a) => { const e = ivEachG(a); return e > 0 ? Math.round((ivGrossG(a) - ivTareG(a)) / e) : 0; };
+  const ivSetTare = async (it, tare, tareUnit) => {
     setIvBusy("act");
     try {
-      await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, tare } });
+      await ivPost({ op: "inv-item", item: { id: it.id, name: it.name, lane: it.lane, unit: it.unit, tare, tareUnit: ivWU(tareUnit) } });
       await ivLoad();
-      setIvAct((a) => (a && a.item && a.item.id === it.id ? Object.assign({}, a, { item: Object.assign({}, a.item, { tare }), tareEdit: null }) : a));
-      flash("Empty bucket saved as " + tare + ".");
+      setIvAct((a) => (a && a.item && a.item.id === it.id ? Object.assign({}, a, { item: Object.assign({}, a.item, { tare, tareUnit: ivWU(tareUnit) }), tareEdit: null, tareUnitEdit: null }) : a));
+      flash("Empty bucket saved as " + tare + " " + ivWU(tareUnit) + ".");
     } catch (e) { flash("Couldn't save — " + errMsg(e)); }
     setIvBusy("");
   };
@@ -9181,10 +9198,23 @@ function App() {
                 <div className="estfields">
                   <label className="estf"><span>Unit</span><input value={ivItemDraft.unit} onChange={(e) => setIvItemDraft({ ...ivItemDraft, unit: e.target.value })} placeholder={ivItemDraft.lane === "roll" ? "roll" : "ea"} /></label>
                   <label className="estf"><span>Reorder at</span><input type="number" value={ivItemDraft.reorder} onChange={(e) => setIvItemDraft({ ...ivItemDraft, reorder: e.target.value })} placeholder={String(ivDefaultReorder(ivItemDraft.lane, ivItemDraft.unit))} /></label>
-                  {ivItemDraft.lane === "weight" && <label className="estf"><span>Empty bucket (tare)</span><input type="number" step="0.01" value={ivItemDraft.tare} onChange={(e) => setIvItemDraft({ ...ivItemDraft, tare: e.target.value })} /></label>}
-                  {ivItemDraft.lane === "weight" && <label className="estf"><span>One weighs</span><input type="number" step="0.00001" value={ivItemDraft.each} onChange={(e) => setIvItemDraft({ ...ivItemDraft, each: e.target.value })} /></label>}
                   {ivItemDraft.lane === "roll" && <label className="estf"><span>Coverage per roll</span><input type="number" step="0.1" value={ivItemDraft.perRoll} onChange={(e) => setIvItemDraft({ ...ivItemDraft, perRoll: e.target.value })} placeholder="2" /></label>}
                 </div>
+                {/* WEIGHTS CARRY THEIR OWN UNIT — a bucket is pounds, a screw is grams. */}
+                {ivItemDraft.lane === "weight" && (
+                  <div style={{ marginTop: 6, padding: "8px 10px", background: "#F7F9FA", border: "1px solid #E7E9ED", borderRadius: 10 }}>
+                    <div className="hint" style={{ fontWeight: 700 }}>Weights <span style={{ fontWeight: 400 }}>each one has its own unit</span></div>
+                    {[["tare", "tareUnit", "Empty bucket", "0.01", "lb"], ["each", "eachUnit", "One weighs", "0.001", "g"]].map(([vk, uk, lbl, step, dflt]) => (
+                      <div key={vk} style={{ display: "flex", gap: 6, alignItems: "end", marginTop: 5 }}>
+                        <label className="estf" style={{ flex: 1, margin: 0 }}><span>{lbl}</span><input type="number" step={step} value={ivItemDraft[vk]} onChange={(e) => setIvItemDraft({ ...ivItemDraft, [vk]: e.target.value })} /></label>
+                        <select className="in" style={{ width: 78 }} value={ivWU(ivItemDraft[uk] || dflt)} onChange={(e) => setIvItemDraft({ ...ivItemDraft, [uk]: e.target.value })}>
+                          {IV_WU_KEYS.map((u) => <option key={u} value={u}>{u}</option>)}
+                        </select>
+                      </div>
+                    ))}
+                    <div className="hint" style={{ marginTop: 4 }}>Weigh the bucket in pounds and the fastener in grams if that's what your scale reads — it converts.</div>
+                  </div>
+                )}
                 <label className="estf"><span>Also called <span className="hint">comma separated — helps the mic match it</span></span><input value={ivItemDraft.aliasText} onChange={(e) => setIvItemDraft({ ...ivItemDraft, aliasText: e.target.value })} placeholder="I&W, ice and water" /></label>
                 <div className="estfields">
                   <label className="estf"><span>Price book row</span><input value={ivItemDraft.bookRef} onChange={(e) => { const b = ivBookMatch(e.target.value); setIvItemDraft({ ...ivItemDraft, bookRef: e.target.value, bookCost: b ? b.cost : ivItemDraft.bookCost }); }} placeholder="match a book name" /></label>
@@ -9208,20 +9238,32 @@ function App() {
                 <div className="hint">on the shelf now: {ivAct.item.qty} {ivAct.item.unit}</div>
                 {ivAct.mode === "scale" ? (
                   <>
-                    <div className="estfields" style={{ marginTop: 4 }}>
-                      <label className="estf"><span>Bucket on the scale</span><input type="number" step="0.01" value={ivAct.gross} onChange={(e) => setIvAct({ ...ivAct, gross: e.target.value })} placeholder="gross weight" /></label>
-                      {/* settable right here: you're standing at the scale with the bucket in your hand */}
-                      <label className="estf"><span>Empty bucket</span><input type="number" step="0.01" value={ivAct.tareEdit != null ? ivAct.tareEdit : ivAct.item.tare} onChange={(e) => setIvAct({ ...ivAct, tareEdit: e.target.value })} /></label>
+                    {/* Three weights, each with its own unit — the bucket in pounds, the fastener
+                        in grams. Everything converts to grams before the division. */}
+                    <div style={{ display: "flex", gap: 6, alignItems: "end", marginTop: 4 }}>
+                      <label className="estf" style={{ flex: 1, margin: 0 }}><span>Bucket on the scale</span><input type="number" step="0.01" value={ivAct.gross} onChange={(e) => setIvAct({ ...ivAct, gross: e.target.value })} placeholder="gross" /></label>
+                      <select className="in" style={{ width: 78 }} value={ivWU(ivAct.grossUnit || ivAct.item.tareUnit)} onChange={(e) => setIvAct({ ...ivAct, grossUnit: e.target.value })}>
+                        {IV_WU_KEYS.map((u) => <option key={u} value={u}>{u}</option>)}
+                      </select>
                     </div>
-                    <div className="hint" style={{ marginTop: 2 }}>Whatever your scale reads — pounds or kilos, just keep it the same for both.</div>
-                    {ivAct.tareEdit != null && num(ivAct.tareEdit) !== num(ivAct.item.tare) && (
-                      <button className="btn ghost full" style={{ marginTop: 5, padding: "6px 10px", fontSize: 12.5 }} disabled={ivBusy === "act"} onClick={() => ivSetTare(ivAct.item, num(ivAct.tareEdit))}>Save {num(ivAct.tareEdit)} as the empty-bucket weight</button>
+                    {/* settable right here: you're standing at the scale with the bucket in your hand */}
+                    <div style={{ display: "flex", gap: 6, alignItems: "end", marginTop: 5 }}>
+                      <label className="estf" style={{ flex: 1, margin: 0 }}><span>Empty bucket</span><input type="number" step="0.01" value={ivAct.tareEdit != null ? ivAct.tareEdit : ivAct.item.tare} onChange={(e) => setIvAct({ ...ivAct, tareEdit: e.target.value })} /></label>
+                      <select className="in" style={{ width: 78 }} value={ivTareUOf(ivAct)} onChange={(e) => setIvAct({ ...ivAct, tareUnitEdit: e.target.value })}>
+                        {IV_WU_KEYS.map((u) => <option key={u} value={u}>{u}</option>)}
+                      </select>
+                    </div>
+                    {((ivAct.tareEdit != null && num(ivAct.tareEdit) !== num(ivAct.item.tare)) || (ivAct.tareUnitEdit != null && ivAct.tareUnitEdit !== ivWU(ivAct.item.tareUnit))) && (
+                      <button className="btn ghost full" style={{ marginTop: 5, padding: "6px 10px", fontSize: 12.5 }} disabled={ivBusy === "act"} onClick={() => ivSetTare(ivAct.item, ivTareOf(ivAct), ivTareUOf(ivAct))}>Save {ivTareOf(ivAct)} {ivTareUOf(ivAct)} as the empty bucket</button>
                     )}
-                    {num(ivAct.item.each) > 0 && num(ivAct.gross) > ivTareOf(ivAct) && <div style={{ fontWeight: 800, marginTop: 5 }}>≈ {Math.round((num(ivAct.gross) - ivTareOf(ivAct)) / num(ivAct.item.each))} {ivAct.item.unit} <span className="hint">approx — oil, dirt and mixed lengths nudge it</span></div>}
-                    {!(num(ivAct.item.each) > 0) && <div className="hint" style={{ marginTop: 5, color: "#8A5A12", fontWeight: 700 }}>No each-weight on file yet. Put a known count on the scale and teach it:</div>}
-                    <div style={{ display: "flex", gap: 6, marginTop: 6, alignItems: "end" }}>
-                      <label className="estf" style={{ flex: 1 }}><span>That's how many?</span><input type="number" value={ivAct.known} onChange={(e) => setIvAct({ ...ivAct, known: e.target.value })} placeholder="100" /></label>
-                      <button className="btn ghost" disabled={ivBusy === "act"} onClick={() => ivActSave({ ...ivAct, mode: "learn" })}>Teach it</button>
+                    <div className="hint" style={{ marginTop: 5 }}>{num(ivAct.item.each) > 0 ? "one weighs " + num(ivAct.item.each) + " " + ivWU(ivAct.item.eachUnit) + " — change it in Edit item" : "no each-weight on file yet"}</div>
+                    {ivEachG(ivAct) > 0 && ivGrossG(ivAct) > ivTareG(ivAct) && <div style={{ fontWeight: 800, marginTop: 5 }}>≈ {ivCountFrom(ivAct)} {ivAct.item.unit} <span className="hint">approx — oil, dirt and mixed lengths nudge it</span></div>}
+                    <div style={{ marginTop: 6, padding: "8px 10px", background: "#FFF7E6", border: "1px solid #F2C98A", borderRadius: 10 }}>
+                      <div style={{ fontSize: 12.5, color: "#8A5A12" }}><b>Don't know what one weighs?</b> It's lighter than most shop scales can read on its own — put a known count in the bucket and let it work it out.</div>
+                      <div style={{ display: "flex", gap: 6, marginTop: 5, alignItems: "end" }}>
+                        <label className="estf" style={{ flex: 1, margin: 0 }}><span>That's how many?</span><input type="number" value={ivAct.known || ""} onChange={(e) => setIvAct({ ...ivAct, known: e.target.value })} placeholder="100" /></label>
+                        <button className="btn ghost" disabled={ivBusy === "act"} onClick={() => ivActSave({ ...ivAct, mode: "learn" })}>Teach it</button>
+                      </div>
                     </div>
                   </>
                 ) : (
